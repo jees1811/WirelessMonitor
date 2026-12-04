@@ -16,10 +16,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Apply upgraded files
+      - name: Apply reverse touch, controller passthrough, and Android 15 projection callback
         run: |
           rm -rf app/src/main/res/values/app
           mkdir -p app/src/main/java/com/wirelessmonitor
+          mkdir -p app/src/main/res/xml
+
+          cat << 'EOF' > app/src/main/res/xml/remote_input_service_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/app_name"
+              android:notificationTimeout="100" />
+          EOF
 
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
@@ -72,9 +83,81 @@ jobs:
                       android:enabled="true"
                       android:exported="false"
                       android:foregroundServiceType="mediaProjection|mediaPlayback" />
+
+                  <service
+                      android:name=".RemoteInputService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/remote_input_service_config" />
+                  </service>
               </application>
 
           </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/wirelessmonitor/RemoteInputService.kt
+          package com.wirelessmonitor
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.os.Build
+          import android.view.accessibility.AccessibilityEvent
+
+          class RemoteInputService : AccessibilityService() {
+
+              companion object {
+                  var instance: RemoteInputService? = null
+              }
+
+              private var activePath: Path? = null
+              private var strokeStartTime: Long = 0L
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  instance = null
+                  super.onDestroy()
+              }
+
+              fun handleRemoteTouch(action: Int, normX: Float, normY: Float) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+                  val metrics = resources.displayMetrics
+                  val px = (normX.coerceIn(0f, 1f) * metrics.widthPixels)
+                  val py = (normY.coerceIn(0f, 1f) * metrics.heightPixels)
+
+                  when (action) {
+                      0 -> { // DOWN
+                          activePath = Path().apply { moveTo(px, py) }
+                          strokeStartTime = System.currentTimeMillis()
+                      }
+                      2 -> { // MOVE
+                          activePath?.lineTo(px, py)
+                      }
+                      1 -> { // UP -> dispatch complete gesture
+                          val path = activePath ?: Path().apply { moveTo(px, py) }
+                          path.lineTo(px, py)
+                          val duration = (System.currentTimeMillis() - strokeStartTime).coerceIn(15L, 2500L)
+                          val stroke = GestureDescription.StrokeDescription(path, 0L, duration)
+                          val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                          dispatchGesture(gesture, null, null)
+                          activePath = null
+                      }
+                  }
+              }
+          }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/wirelessmonitor/VideoReceiverView.kt
@@ -82,6 +165,7 @@ jobs:
 
           import android.content.Context
           import android.util.AttributeSet
+          import android.view.MotionEvent
           import android.view.SurfaceHolder
           import android.view.SurfaceView
 
@@ -96,6 +180,7 @@ jobs:
 
               var onSurfaceReady: ((SurfaceHolder) -> Unit)? = null
               var onSurfaceDestroyed: (() -> Unit)? = null
+              var onNormalizedTouch: ((action: Int, normX: Float, normY: Float) -> Unit)? = null
 
               init {
                   holder.addCallback(this)
@@ -108,6 +193,19 @@ jobs:
                       videoHeight = height
                       post { requestLayout() }
                   }
+              }
+
+              override fun onTouchEvent(event: MotionEvent): Boolean {
+                  if (width > 0 && height > 0) {
+                      val normX = (event.x / width.toFloat()).coerceIn(0f, 1f)
+                      val normY = (event.y / height.toFloat()).coerceIn(0f, 1f)
+                      when (event.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> onNormalizedTouch?.invoke(0, normX, normY)
+                          MotionEvent.ACTION_MOVE -> onNormalizedTouch?.invoke(2, normX, normY)
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onNormalizedTouch?.invoke(1, normX, normY)
+                      }
+                  }
+                  return true
               }
 
               override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -174,7 +272,9 @@ jobs:
           import android.net.wifi.WifiManager
           import android.os.Build
           import android.os.Bundle
+          import android.os.Handler
           import android.os.IBinder
+          import android.os.Looper
           import android.os.PowerManager
           import android.view.Surface
           import androidx.core.content.ContextCompat
@@ -205,6 +305,8 @@ jobs:
                   const val PACKET_AUDIO: Byte = 0x02
                   const val PACKET_KEYFRAME_REQ: Byte = 0x03
                   const val PACKET_CONFIG: Byte = 0x04
+                  const val PACKET_TOUCH: Byte = 0x05
+                  const val PACKET_GAMEPAD: Byte = 0x06
               }
 
               private var mediaProjection: MediaProjection? = null
@@ -228,6 +330,15 @@ jobs:
               private var streamHeight = 1000
               private var useHevc = true
               private var cachedConfigNal: ByteArray? = null
+
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              private val projectionCallback = object : MediaProjection.Callback() {
+                  override fun onStop() {
+                      stopStreaming()
+                      stopSelf()
+                  }
+              }
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -280,14 +391,14 @@ jobs:
                   val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       Notification.Builder(this, CHANNEL_ID)
                           .setContentTitle("WirelessMonitor Active")
-                          .setContentText("Streaming 7:5 low-latency video & audio")
+                          .setContentText("Streaming 7:5 video, audio & remote touch")
                           .setSmallIcon(android.R.drawable.ic_media_play)
                           .build()
                   } else {
                       @Suppress("DEPRECATION")
                       Notification.Builder(this)
                           .setContentTitle("WirelessMonitor Active")
-                          .setContentText("Streaming 7:5 low-latency video & audio")
+                          .setContentText("Streaming 7:5 video, audio & remote touch")
                           .setSmallIcon(android.R.drawable.ic_media_play)
                           .build()
                   }
@@ -334,10 +445,12 @@ jobs:
                           }
 
                           val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                          mediaProjection = mpm.getMediaProjection(resultCode, data)
+                          val projection = mpm.getMediaProjection(resultCode, data)
+                          mediaProjection = projection
+                          projection?.registerCallback(projectionCallback, mainHandler)
 
                           setupVideoEncoder()
-                          virtualDisplay = mediaProjection?.createVirtualDisplay(
+                          virtualDisplay = projection?.createVirtualDisplay(
                               "WirelessMonitor7x5",
                               streamWidth,
                               streamHeight,
@@ -345,7 +458,7 @@ jobs:
                               DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                               inputSurface,
                               null,
-                              null
+                              mainHandler
                           )
 
                           startControlListenerThread()
@@ -431,12 +544,717 @@ jobs:
               private fun startControlListenerThread() {
                   Thread {
                       val socket = udpSocket ?: return@Thread
-                      val buf = ByteArray(64)
+                      val buf = ByteArray(128)
                       val packet = DatagramPacket(buf, buf.size)
                       while (isRunning.get()) {
                           try {
                               socket.receive(packet)
-                              if (packet.length > 0 && buf[0] == PACKET_KEYFRAME_REQ) {
-                                  sendStreamMetadata()
-                                  val params = Bundle().apply {
-                                      putInt(MediaCodec.PARAMETER_KEY_REQUE
+                              if (packet.length <= 0) continue
+                              when (buf[0]) {
+                                  PACKET_KEYFRAME_REQ -> {
+                                      sendStreamMetadata()
+                                      val params = Bundle().apply {
+                                          putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                                      }
+                                      videoEncoder?.setParameters(params)
+                                  }
+                                  PACKET_TOUCH -> {
+                                      if (packet.length >= 10) {
+                                          val bb = ByteBuffer.wrap(buf, 1, 9)
+                                          val action = bb.get().toInt()
+                                          val normX = bb.float
+                                          val normY = bb.float
+                                          mainHandler.post {
+                                              RemoteInputService.instance?.handleRemoteTouch(action, normX, normY)
+                                          }
+                                      }
+                                  }
+                              }
+                          } catch (_: Exception) {
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun startAudioCaptureThread() {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+                  val projection = mediaProjection ?: return
+
+                  Thread {
+                      try {
+                          val sampleRate = 48000
+                          val channelConfig = AudioFormat.CHANNEL_IN_STEREO
+                          val encoding = AudioFormat.ENCODING_PCM_16BIT
+
+                          val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                              .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                              .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                              .build()
+
+                          val audioFormat = AudioFormat.Builder()
+                              .setEncoding(encoding)
+                              .setSampleRate(sampleRate)
+                              .setChannelMask(channelConfig)
+                              .build()
+
+                          val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
+                          val chunkBytes = 1920
+
+                          val recorder = AudioRecord.Builder()
+                              .setAudioFormat(audioFormat)
+                              .setBufferSizeInBytes(maxOf(minBuf, chunkBytes * 2))
+                              .setAudioPlaybackCaptureConfig(config)
+                              .build()
+
+                          audioRecord = recorder
+                          recorder.startRecording()
+
+                          val pcmBuf = ByteArray(chunkBytes)
+                          while (isRunning.get()) {
+                              val read = recorder.read(pcmBuf, 0, pcmBuf.size)
+                              if (read > 0) {
+                                  val payload = if (read == pcmBuf.size) pcmBuf else pcmBuf.copyOf(read)
+                                  val afid = audioFrameCounter.incrementAndGet()
+                                  sendPacketized(PACKET_AUDIO, afid, System.nanoTime() / 1000L, payload)
+                              }
+                          }
+                      } catch (e: Exception) {
+                          e.printStackTrace()
+                      }
+                  }.start()
+              }
+
+              private fun sendPacketized(type: Byte, frameId: Int, ptsUs: Long, data: ByteArray) {
+                  val socket = udpSocket ?: return
+                  val addr = targetAddress ?: return
+                  val totalChunks = ((data.size + MAX_UDP_PAYLOAD - 1) / MAX_UDP_PAYLOAD).coerceAtLeast(1)
+
+                  for (chunkIdx in 0 until totalChunks) {
+                      val start = chunkIdx * MAX_UDP_PAYLOAD
+                      val end = minOf(start + MAX_UDP_PAYLOAD, data.size)
+                      val payloadLen = end - start
+
+                      val packetBuf = ByteBuffer.allocate(17 + payloadLen).apply {
+                          put(type)
+                          putInt(frameId)
+                          putShort(chunkIdx.toShort())
+                          putShort(totalChunks.toShort())
+                          putLong(ptsUs)
+                          put(data, start, payloadLen)
+                      }
+
+                      val raw = packetBuf.array()
+                      try {
+                          socket.send(DatagramPacket(raw, raw.size, addr, targetPort))
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+
+              private fun stopStreaming() {
+                  if (!isRunning.getAndSet(false)) return
+                  try { mediaProjection?.unregisterCallback(projectionCallback) } catch (_: Exception) {}
+                  try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
+                  try { virtualDisplay?.release() } catch (_: Exception) {}
+                  try { videoEncoder?.stop(); videoEncoder?.release() } catch (_: Exception) {}
+                  try { inputSurface?.release() } catch (_: Exception) {}
+                  try { mediaProjection?.stop() } catch (_: Exception) {}
+                  try { udpSocket?.close() } catch (_: Exception) {}
+                  try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+                  try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
+              }
+
+              override fun onDestroy() {
+                  stopStreaming()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/wirelessmonitor/VideoReceiver.kt
+          package com.wirelessmonitor
+
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioTrack
+          import android.media.MediaCodec
+          import android.media.MediaFormat
+          import android.os.Build
+          import android.view.Surface
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import java.nio.ByteBuffer
+          import java.util.concurrent.Executors
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          class VideoReceiver(
+              private val surface: Surface,
+              private val listenPort: Int = ScreenCaptureService.DEFAULT_UDP_PORT,
+              private val onResolutionChanged: (Int, Int) -> Unit
+          ) {
+              private val isRunning = AtomicBoolean(false)
+              private val controlExecutor = Executors.newSingleThreadExecutor()
+              private var udpSocket: DatagramSocket? = null
+              private var videoDecoder: MediaCodec? = null
+              private var audioTrack: AudioTrack? = null
+
+              @Volatile
+              private var senderAddress: InetAddress? = null
+              @Volatile
+              private var senderPort: Int = listenPort
+
+              private var currentMime = MediaFormat.MIMETYPE_VIDEO_HEVC
+              private var currentWidth = 1400
+              private var currentHeight = 1000
+
+              private var activeFrameId = -1
+              private var activeChunks: Array<ByteArray?>? = null
+              private var receivedChunkCount = 0
+              private var lastKeyframeReqTime = 0L
+
+              fun start() {
+                  if (isRunning.getAndSet(true)) return
+                  initAudioTrack()
+                  initDecoder(currentMime, currentWidth, currentHeight)
+
+                  Thread {
+                      try {
+                          val socket = DatagramSocket(listenPort).apply {
+                              receiveBufferSize = 1024 * 1024
+                              trafficClass = 0x10
+                          }
+                          udpSocket = socket
+                          val buf = ByteArray(2048)
+                          val packet = DatagramPacket(buf, buf.size)
+
+                          while (isRunning.get()) {
+                              socket.receive(packet)
+                              senderAddress = packet.address
+                              senderPort = packet.port
+                              if (packet.length >= 17) {
+                                  handlePacket(buf, packet.length)
+                              }
+                          }
+                      } catch (e: Exception) {
+                          e.printStackTrace()
+                      }
+                  }.start()
+              }
+
+              fun sendTouch(action: Int, normX: Float, normY: Float) {
+                  val addr = senderAddress ?: return
+                  val socket = udpSocket ?: return
+                  val payload = ByteBuffer.allocate(10).apply {
+                      put(ScreenCaptureService.PACKET_TOUCH)
+                      put(action.toByte())
+                      putFloat(normX)
+                      putFloat(normY)
+                  }.array()
+                  controlExecutor.execute {
+                      try {
+                          socket.send(DatagramPacket(payload, payload.size, addr, senderPort))
+                      } catch (_: Exception) {}
+                  }
+              }
+
+              private fun initDecoder(mime: String, width: Int, height: Int) {
+                  try {
+                      videoDecoder?.stop()
+                      videoDecoder?.release()
+                  } catch (_: Exception) {}
+
+                  try {
+                      val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                          setInteger(MediaFormat.KEY_PRIORITY, 0)
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                              setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                          }
+                      }
+                      val decoder = MediaCodec.createDecoderByType(mime)
+                      decoder.configure(format, surface, null, 0)
+                      decoder.start()
+                      videoDecoder = decoder
+                      currentMime = mime
+                      currentWidth = width
+                      currentHeight = height
+                      onResolutionChanged(width, height)
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  }
+              }
+
+              private fun initAudioTrack() {
+                  try {
+                      val sampleRate = 48000
+                      val channelOut = AudioFormat.CHANNEL_OUT_STEREO
+                      val encoding = AudioFormat.ENCODING_PCM_16BIT
+                      val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelOut, encoding)
+
+                      val builder = AudioTrack.Builder()
+                          .setAudioAttributes(
+                              AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_GAME)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                  .build()
+                          )
+                          .setAudioFormat(
+                              AudioFormat.Builder()
+                                  .setEncoding(encoding)
+                                  .setSampleRate(sampleRate)
+                                  .setChannelMask(channelOut)
+                                  .build()
+                          )
+                          .setBufferSizeInBytes(minBuf)
+                          .setTransferMode(AudioTrack.MODE_STREAM)
+
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                      }
+
+                      audioTrack = builder.build().apply { play() }
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  }
+              }
+
+              private fun handlePacket(raw: ByteArray, length: Int) {
+                  val bb = ByteBuffer.wrap(raw, 0, length)
+                  val type = bb.get()
+                  val frameId = bb.int
+                  val chunkIdx = bb.short.toInt() and 0xFFFF
+                  val totalChunks = bb.short.toInt() and 0xFFFF
+                  val ptsUs = bb.long
+
+                  val payloadLen = length - 17
+                  if (payloadLen <= 0) return
+                  val payload = ByteArray(payloadLen)
+                  bb.get(payload)
+
+                  when (type) {
+                      ScreenCaptureService.PACKET_CONFIG -> {
+                          if (payload.size >= 9) {
+                              val cfg = ByteBuffer.wrap(payload)
+                              val isHevc = cfg.get() == 1.toByte()
+                              val w = cfg.int
+                              val h = cfg.int
+                              val targetMime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+                              if (targetMime != currentMime || w != currentWidth || h != currentHeight) {
+                                  initDecoder(targetMime, w, h)
+                              }
+                          }
+                      }
+
+                      ScreenCaptureService.PACKET_VIDEO -> {
+                          if (totalChunks <= 0 || chunkIdx >= totalChunks) return
+
+                          if (frameId != activeFrameId) {
+                              if (activeFrameId != -1 && activeChunks != null && receivedChunkCount < (activeChunks?.size ?: 0)) {
+                                  requestKeyframe()
+                              }
+                              if (frameId < activeFrameId && (activeFrameId - frameId) < 1000) {
+                                  return
+                              }
+                              activeFrameId = frameId
+                              activeChunks = arrayOfNulls(totalChunks)
+                              receivedChunkCount = 0
+                          }
+
+                          val chunks = activeChunks ?: return
+                          if (chunks[chunkIdx] == null) {
+                              chunks[chunkIdx] = payload
+                              receivedChunkCount++
+                          }
+
+                          if (receivedChunkCount == totalChunks) {
+                              var totalSize = 0
+                              for (c in chunks) totalSize += c?.size ?: 0
+                              val fullFrame = ByteArray(totalSize)
+                              var offset = 0
+                              for (c in chunks) {
+                                  if (c != null) {
+                                      System.arraycopy(c, 0, fullFrame, offset, c.size)
+                                      offset += c.size
+                                  }
+                              }
+                              activeChunks = null
+                              decodeVideoFrame(fullFrame, ptsUs)
+                          }
+                      }
+
+                      ScreenCaptureService.PACKET_AUDIO -> {
+                          try {
+                              audioTrack?.write(payload, 0, payload.size, AudioTrack.WRITE_NON_BLOCKING)
+                          } catch (_: Exception) {}
+                      }
+                  }
+              }
+
+              private fun decodeVideoFrame(data: ByteArray, ptsUs: Long) {
+                  val decoder = videoDecoder ?: return
+                  try {
+                      val inIdx = decoder.dequeueInputBuffer(0)
+                      if (inIdx >= 0) {
+                          val inBuf = decoder.getInputBuffer(inIdx)
+                          inBuf?.clear()
+                          inBuf?.put(data)
+                          decoder.queueInputBuffer(inIdx, 0, data.size, ptsUs, 0)
+                      } else {
+                          requestKeyframe()
+                      }
+
+                      val info = MediaCodec.BufferInfo()
+                      var outIdx = decoder.dequeueOutputBuffer(info, 0)
+                      while (outIdx >= 0) {
+                          decoder.releaseOutputBuffer(outIdx, true)
+                          outIdx = decoder.dequeueOutputBuffer(info, 0)
+                      }
+                  } catch (_: Exception) {
+                      requestKeyframe()
+                  }
+              }
+
+              private fun requestKeyframe() {
+                  val now = System.currentTimeMillis()
+                  if (now - lastKeyframeReqTime < 500) return
+                  lastKeyframeReqTime = now
+                  val addr = senderAddress ?: return
+                  val socket = udpSocket ?: return
+                  controlExecutor.execute {
+                      try {
+                          val req = byteArrayOf(ScreenCaptureService.PACKET_KEYFRAME_REQ)
+                          socket.send(DatagramPacket(req, req.size, addr, senderPort))
+                      } catch (_: Exception) {}
+                  }
+              }
+
+              fun stop() {
+                  if (!isRunning.getAndSet(false)) return
+                  try { udpSocket?.close() } catch (_: Exception) {}
+                  try { videoDecoder?.stop(); videoDecoder?.release() } catch (_: Exception) {}
+                  try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/wirelessmonitor/ReceiverActivity.kt
+          package com.wirelessmonitor
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.SurfaceHolder
+          import android.view.View
+          import android.view.WindowInsets
+          import android.view.WindowInsetsController
+          import android.widget.FrameLayout
+
+          class ReceiverActivity : Activity() {
+
+              companion object {
+                  const val EXTRA_PORT = "udp_port"
+              }
+
+              private var receiverView: VideoReceiverView? = null
+              private var videoReceiver: VideoReceiver? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val port = intent.getIntExtra(EXTRA_PORT, ScreenCaptureService.DEFAULT_UDP_PORT)
+
+                  val root = FrameLayout(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                  }
+
+                  val view = VideoReceiverView(this).apply {
+                      layoutParams = FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          Gravity.CENTER
+                      )
+                      onSurfaceReady = { holder: SurfaceHolder ->
+                          startReceiver(holder, port)
+                      }
+                      onSurfaceDestroyed = {
+                          videoReceiver?.stop()
+                          videoReceiver = null
+                      }
+                      onNormalizedTouch = { action, normX, normY ->
+                          videoReceiver?.sendTouch(action, normX, normY)
+                      }
+                  }
+
+                  receiverView = view
+                  root.addView(view)
+                  setContentView(root)
+                  enterFullscreen()
+              }
+
+              private fun startReceiver(holder: SurfaceHolder, port: Int) {
+                  videoReceiver?.stop()
+                  videoReceiver = VideoReceiver(holder.surface, port) { w, h ->
+                      receiverView?.setVideoAspectRatio(w, h)
+                  }.also { it.start() }
+              }
+
+              private fun enterFullscreen() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      window.insetsController?.let {
+                          it.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                          it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      }
+                  } else {
+                      @Suppress("DEPRECATION")
+                      window.decorView.systemUiVisibility = (
+                          View.SYSTEM_UI_FLAG_FULLSCREEN
+                              or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          )
+                  }
+              }
+
+              override fun onDestroy() {
+                  videoReceiver?.stop()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/wirelessmonitor/MainActivity.kt
+          package com.wirelessmonitor
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import java.net.Inet4Address
+          import java.net.NetworkInterface
+
+          class MainActivity : Activity() {
+
+              companion object {
+                  private const val REQ_MEDIA_PROJECTION = 2001
+                  private const val REQ_PERMISSIONS = 2002
+              }
+
+              private lateinit var ipInput: EditText
+              private lateinit var highQualityCheck: CheckBox
+              private lateinit var statusText: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val prefs = getSharedPreferences("wm_prefs", Context.MODE_PRIVATE)
+                  val savedIp = prefs.getString("last_ip", "192.168.") ?: "192.168."
+
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#121212"))
+                  }
+
+                  val container = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 64, 48, 64)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "WirelessMonitor 7:5"
+                      textSize = 24f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                  }
+
+                  val localIpLabel = TextView(this).apply {
+                      text = "This Device IP: ${getLocalIpAddress()}"
+                      textSize = 15f
+                      setTextColor(Color.parseColor("#80CBC4"))
+                      setPadding(0, 16, 0, 32)
+                  }
+
+                  val receiverHeader = TextView(this).apply {
+                      text = "1. RECEIVER MODE (OnePlus Pad 2)"
+                      textSize = 16f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                  }
+
+                  val startReceiverBtn = Button(this).apply {
+                      text = "Open Fullscreen 7:5 Receiver"
+                      setOnClickListener {
+                          startActivity(Intent(this@MainActivity, ReceiverActivity::class.java))
+                      }
+                  }
+
+                  val senderHeader = TextView(this).apply {
+                      text = "2. SENDER MODE (OnePlus 13)"
+                      textSize = 16f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(Color.WHITE)
+                      setPadding(0, 48, 0, 8)
+                  }
+
+                  ipInput = EditText(this).apply {
+                      hint = "Enter Receiver IP (e.g. 192.168.x.x)"
+                      setText(savedIp)
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.GRAY)
+                      inputType = InputType.TYPE_CLASS_PHONE
+                  }
+
+                  highQualityCheck = CheckBox(this).apply {
+                      text = "High Res 1680x1200 (Unchecked = 1400x1000)"
+                      setTextColor(Color.LTGRAY)
+                  }
+
+                  val enableTouchBtn = Button(this).apply {
+                      text = "Enable Remote Touch Control (Accessibility)"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                          Toast.makeText(this@MainActivity, "Enable WirelessMonitor under Downloaded Apps", Toast.LENGTH_LONG).show()
+                      }
+                  }
+
+                  val startSenderBtn = Button(this).apply {
+                      text = "Start Low-Latency UDP Stream"
+                      setOnClickListener {
+                          val targetIp = ipInput.text.toString().trim()
+                          if (targetIp.length < 7) {
+                              Toast.makeText(this@MainActivity, "Enter valid Pad 2 IP address", Toast.LENGTH_SHORT).show()
+                              return@setOnClickListener
+                          }
+                          prefs.edit().putString("last_ip", targetIp).apply()
+                          requestPermissionsAndCapture()
+                      }
+                  }
+
+                  val stopSenderBtn = Button(this).apply {
+                      text = "Stop Stream"
+                      setOnClickListener {
+                          val stopIntent = Intent(this@MainActivity, ScreenCaptureService::class.java).apply {
+                              action = ScreenCaptureService.ACTION_STOP
+                          }
+                          startService(stopIntent)
+                          statusText.text = "Status: Stopped"
+                      }
+                  }
+
+                  statusText = TextView(this).apply {
+                      text = "Tip: Connect Pad 2 to OnePlus 13 5GHz Hotspot for 1ms latency."
+                      textSize = 13f
+                      setTextColor(Color.parseColor("#B0BEC5"))
+                      setPadding(0, 32, 0, 0)
+                      gravity = Gravity.START
+                  }
+
+                  container.addView(title)
+                  container.addView(localIpLabel)
+                  container.addView(receiverHeader)
+                  container.addView(startReceiverBtn)
+                  container.addView(senderHeader)
+                  container.addView(ipInput)
+                  container.addView(highQualityCheck)
+                  container.addView(enableTouchBtn)
+                  container.addView(startSenderBtn)
+                  container.addView(stopSenderBtn)
+                  container.addView(statusText)
+
+                  scroll.addView(container)
+                  setContentView(scroll)
+              }
+
+              private fun requestPermissionsAndCapture() {
+                  val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      needed.add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  val missing = needed.filter {
+                      ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+                  }
+                  if (missing.isNotEmpty()) {
+                      ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_PERMISSIONS)
+                  } else {
+                      launchMediaProjectionPrompt()
+                  }
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == REQ_PERMISSIONS) {
+                      launchMediaProjectionPrompt()
+                  }
+              }
+
+              private fun launchMediaProjectionPrompt() {
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_MEDIA_PROJECTION && resultCode == RESULT_OK && data != null) {
+                      val targetIp = ipInput.text.toString().trim()
+                      val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                          action = ScreenCaptureService.ACTION_START
+                          putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                          putExtra(ScreenCaptureService.EXTRA_DATA, data)
+                          putExtra(ScreenCaptureService.EXTRA_TARGET_IP, targetIp)
+                          putExtra(ScreenCaptureService.EXTRA_HIGH_QUALITY, highQualityCheck.isChecked)
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(serviceIntent)
+                      } else {
+                          startService(serviceIntent)
+                      }
+                      statusText.text = "Status: Streaming 7:5 UDP to $targetIp"
+                  }
+              }
+
+              private fun getLocalIpAddress(): String {
+                  try {
+                      val interfaces = NetworkInterface.getNetworkInterfaces()
+                      while (interfaces.hasMoreElements()) {
+                          val intf = interfaces.nextElement()
+                          val addrs = intf.inetAddresses
+                          while (addrs.hasMoreElements()) {
+                              val addr = addrs.nextElement()
+                              if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                                  return addr.hostAddress ?: "Unknown"
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {}
+                  return "Connect Wi-Fi / Hotspot"
+              }
+          }
+          EOF
+
+      - name: Commit and push upgraded code
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Add reverse touch control and Android 15 projection callback"
+          git push
+
