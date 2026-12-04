@@ -1,0 +1,178 @@
+name: Apply Low-Latency Upgrade
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/apply_upgrade.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  upgrade-codebase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Write upgraded low-latency UDP and 7:5 codebase
+        run: |
+          python3 - << 'EOF'
+          import os, shutil
+
+          # Remove accidental nested duplicate folder if present
+          dup_dir = "app/src/main/res/values/app"
+          if os.path.exists(dup_dir):
+              shutil.rmtree(dup_dir)
+
+          files = {}
+
+          files["app/src/main/AndroidManifest.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:name=".WirelessMonitorApp"
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.WirelessMonitor">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".ReceiverActivity"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+                      android:exported="false"
+                      android:keepScreenOn="true"
+                      android:screenOrientation="landscape"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+
+                  <activity
+                      android:name=".CrashActivity"
+                      android:exported="false" />
+
+                  <service
+                      android:name=".ScreenCaptureService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|mediaPlayback" />
+              </application>
+
+          </manifest>
+          """
+
+          files["app/src/main/java/com/wirelessmonitor/VideoReceiverView.kt"] = """package com.wirelessmonitor
+
+          import android.content.Context
+          import android.util.AttributeSet
+          import android.view.SurfaceHolder
+          import android.view.SurfaceView
+
+          class VideoReceiverView @JvmOverloads constructor(
+              context: Context,
+              attrs: AttributeSet? = null,
+              defStyleAttr: Int = 0
+          ) : SurfaceView(context, attrs, defStyleAttr), SurfaceHolder.Callback {
+
+              private var videoWidth: Int = 1400
+              private var videoHeight: Int = 1000
+
+              var onSurfaceReady: ((SurfaceHolder) -> Unit)? = null
+              var onSurfaceDestroyed: (() -> Unit)? = null
+
+              init {
+                  holder.addCallback(this)
+                  keepScreenOn = true
+              }
+
+              fun setVideoAspectRatio(width: Int, height: Int) {
+                  if (width > 0 && height > 0 && (videoWidth != width || videoHeight != height)) {
+                      videoWidth = width
+                      videoHeight = height
+                      post { requestLayout() }
+                  }
+              }
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  val availableWidth = MeasureSpec.getSize(widthMeasureSpec)
+                  val availableHeight = MeasureSpec.getSize(heightMeasureSpec)
+
+                  if (availableWidth == 0 || availableHeight == 0 || videoWidth == 0 || videoHeight == 0) {
+                      super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                      return
+                  }
+
+                  val targetRatio = videoWidth.toFloat() / videoHeight.toFloat()
+                  val viewRatio = availableWidth.toFloat() / availableHeight.toFloat()
+
+                  val finalWidth: Int
+                  val finalHeight: Int
+
+                  if (viewRatio > targetRatio) {
+                      finalHeight = availableHeight
+                      finalWidth = (availableHeight * targetRatio).toInt()
+                  } else {
+                      finalWidth = availableWidth
+                      finalHeight = (availableWidth / targetRatio).toInt()
+                  }
+
+                  setMeasuredDimension(finalWidth, finalHeight)
+              }
+
+              override fun surfaceCreated(holder: SurfaceHolder) {
+                  onSurfaceReady?.invoke(holder)
+              }
+
+              override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+              override fun surfaceDestroyed(holder: SurfaceHolder) {
+                  onSurfaceDestroyed?.invoke()
+              }
+          }
+          """
+
+          files["app/src/main/java/com/wirelessmonitor/ScreenCaptureService.kt"] = """package com.wirelessmonitor
+
+          import android.Manifest
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioPlaybackCaptureConfiguration
+          import android.media.AudioRecord
+          import android.media.MediaCodec
+          import android.media.MediaCodecInfo
+          import android.media.MediaFormat
+          import android.media.projection.MediaProjection
+          import android
+          
