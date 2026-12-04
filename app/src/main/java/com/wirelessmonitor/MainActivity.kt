@@ -15,11 +15,14 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
@@ -32,15 +35,39 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
 
+    data class ResolutionPreset(
+        val label: String,
+        val width: Int,
+        val height: Int,
+        val bitrate: Int
+    )
+
     companion object {
         private const val REQ_MEDIA_PROJECTION = 2001
         private const val REQ_PERMISSIONS = 2002
+
+        private val PRESETS = listOf(
+            ResolutionPreset("Performance 7:5 (1120x800 • 10 Mbps)", 1120, 800, 10_000_000),
+            ResolutionPreset("Balanced 7:5 (1400x1000 • 14 Mbps)", 1400, 1000, 14_000_000),
+            ResolutionPreset("High 7:5 (1680x1200 • 18 Mbps)", 1680, 1200, 18_000_000),
+            ResolutionPreset("Ultra 7:5 (2100x1500 • 24 Mbps)", 2100, 1500, 24_000_000),
+            ResolutionPreset("Standard 16:9 (1920x1080 • 16 Mbps)", 1920, 1080, 16_000_000)
+        )
+
+        private val FPS_OPTIONS = listOf(60, 90, 120)
+        private val FPS_LABELS = listOf(
+            "60 FPS (Standard • Lowest Heat)",
+            "90 FPS (Smooth • Low Latency)",
+            "120 FPS (Ultra • 8.3ms Pacing)"
+        )
     }
 
     private lateinit var ipInput: EditText
-    private lateinit var highQualityCheck: CheckBox
+    private lateinit var resolutionSpinner: Spinner
+    private lateinit var fpsSpinner: Spinner
     private lateinit var statusText: TextView
     private lateinit var autoDiscoverBtn: Button
+    private lateinit var enableTouchBtn: Button
 
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
@@ -53,6 +80,8 @@ class MainActivity : Activity() {
 
         val prefs = getSharedPreferences("wm_prefs", Context.MODE_PRIVATE)
         val savedIp = prefs.getString("last_ip", "192.168.") ?: "192.168."
+        val savedResIdx = prefs.getInt("res_index", 1).coerceIn(0, PRESETS.lastIndex)
+        val savedFpsIdx = prefs.getInt("fps_index", 0).coerceIn(0, FPS_OPTIONS.lastIndex)
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#121212"))
@@ -112,13 +141,55 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_PHONE
         }
 
-        highQualityCheck = CheckBox(this).apply {
-            text = "High Res 1680x1200 (Unchecked = 1400x1000)"
+        val resLabel = TextView(this).apply {
+            text = "Stream Resolution:"
+            textSize = 14f
             setTextColor(Color.LTGRAY)
+            setPadding(0, 20, 0, 4)
         }
 
-        val enableTouchBtn = Button(this).apply {
-            text = "Enable Remote Touch Control (Accessibility)"
+        resolutionSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                PRESETS.map { it.label }
+            )
+            setSelection(savedResIdx)
+            setBackgroundColor(Color.parseColor("#2A2A2A"))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    (view as? TextView)?.setTextColor(Color.WHITE)
+                    prefs.edit().putInt("res_index", position).apply()
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        }
+
+        val fpsLabel = TextView(this).apply {
+            text = "Target Frame Rate:"
+            textSize = 14f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, 16, 0, 4)
+        }
+
+        fpsSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                FPS_LABELS
+            )
+            setSelection(savedFpsIdx)
+            setBackgroundColor(Color.parseColor("#2A2A2A"))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    (view as? TextView)?.setTextColor(Color.WHITE)
+                    prefs.edit().putInt("fps_index", position).apply()
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        }
+
+        enableTouchBtn = Button(this).apply {
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 Toast.makeText(this@MainActivity, "Enable WirelessMonitor under Downloaded Apps", Toast.LENGTH_LONG).show()
@@ -150,7 +221,7 @@ class MainActivity : Activity() {
         }
 
         statusText = TextView(this).apply {
-            text = "Tip: Tap the top-right FPS/Ping HUD on Pad 2 to dim or brighten it."
+            text = "Tip: Opus audio (128 kbps) + XOR FEC + 90/120 FPS active."
             textSize = 13f
             setTextColor(Color.parseColor("#B0BEC5"))
             setPadding(0, 32, 0, 0)
@@ -164,7 +235,10 @@ class MainActivity : Activity() {
         container.addView(senderHeader)
         container.addView(autoDiscoverBtn)
         container.addView(ipInput)
-        container.addView(highQualityCheck)
+        container.addView(resLabel)
+        container.addView(resolutionSpinner)
+        container.addView(fpsLabel)
+        container.addView(fpsSpinner)
         container.addView(enableTouchBtn)
         container.addView(startSenderBtn)
         container.addView(stopSenderBtn)
@@ -174,6 +248,16 @@ class MainActivity : Activity() {
         setContentView(scroll)
         startNsdDiscovery()
         startBeaconListener()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val active = RemoteInputService.instance != null
+        enableTouchBtn.text = if (active) {
+            "Remote Touch Control: ENABLED ✓"
+        } else {
+            "Enable Remote Touch Control (Accessibility)"
+        }
     }
 
     private fun onReceiverDiscovered(hostIp: String) {
@@ -281,19 +365,24 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_MEDIA_PROJECTION && resultCode == RESULT_OK && data != null) {
             val targetIp = ipInput.text.toString().trim()
+            val preset = PRESETS[resolutionSpinner.selectedItemPosition.coerceIn(0, PRESETS.lastIndex)]
+            val targetFps = FPS_OPTIONS[fpsSpinner.selectedItemPosition.coerceIn(0, FPS_OPTIONS.lastIndex)]
             val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
                 action = ScreenCaptureService.ACTION_START
                 putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(ScreenCaptureService.EXTRA_DATA, data)
                 putExtra(ScreenCaptureService.EXTRA_TARGET_IP, targetIp)
-                putExtra(ScreenCaptureService.EXTRA_HIGH_QUALITY, highQualityCheck.isChecked)
+                putExtra(ScreenCaptureService.EXTRA_WIDTH, preset.width)
+                putExtra(ScreenCaptureService.EXTRA_HEIGHT, preset.height)
+                putExtra(ScreenCaptureService.EXTRA_BITRATE, preset.bitrate)
+                putExtra(ScreenCaptureService.EXTRA_FPS, targetFps)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
             } else {
                 startService(serviceIntent)
             }
-            statusText.text = "Status: Streaming 7:5 UDP to $targetIp"
+            statusText.text = "Status: Streaming ${preset.width}x${preset.height} @ ${targetFps} FPS to $targetIp"
         }
     }
 
