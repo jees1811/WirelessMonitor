@@ -2,231 +2,222 @@ package com.wirelessmonitor
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 class MainActivity : Activity() {
 
     companion object {
-        private const val SCREEN_CAPTURE_REQUEST = 1001
-        private const val AUDIO_PERMISSION_REQUEST = 2001
-    }
-
-    private enum class Quality(
-        val label: String,
-        val maxDimension: Int,
-        val bitrate: Int
-    ) {
-        HIGH("High (1080p)", 1920, 16_000_000),
-        MEDIUM("Medium (720p)", 1280, 8_000_000),
-        LOW("Low (480p, least lag)", 854, 4_000_000)
+        private const val REQ_MEDIA_PROJECTION = 2001
+        private const val REQ_PERMISSIONS = 2002
     }
 
     private lateinit var ipInput: EditText
-    private var selectedQuality = Quality.HIGH
+    private lateinit var highQualityCheck: CheckBox
+    private lateinit var statusText: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        val prefs = getSharedPreferences("wm_prefs", Context.MODE_PRIVATE)
+        val savedIp = prefs.getString("last_ip", "192.168.") ?: "192.168."
 
-        val root = LinearLayout(this).apply {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#121212"))
+        }
+
+        val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 40, 40, 40)
+            setPadding(48, 64, 48, 64)
         }
 
         val title = TextView(this).apply {
-            text = "Wireless Monitor"
-            textSize = 28f
+            text = "WirelessMonitor 7:5"
+            textSize = 24f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
         }
 
-        val description = TextView(this).apply {
-            text = """
-                
-                OnePlus 13 → OnePlus Pad 2
-                
-                Open START RECEIVER on the Pad 2 first.
-                Then tap START SENDER here - it will try to
-                find the Pad automatically. If it can't, type
-                the Pad's IP address below.
-            """.trimIndent()
-            textSize = 18f
+        val localIpLabel = TextView(this).apply {
+            text = "This Device IP: ${getLocalIpAddress()}"
+            textSize = 15f
+            setTextColor(Color.parseColor("#80CBC4"))
+            setPadding(0, 16, 0, 32)
         }
 
-        val qualityLabel = TextView(this).apply {
-            text = "Quality"
-            textSize = 18f
-            setPadding(0, 30, 0, 0)
+        val receiverHeader = TextView(this).apply {
+            text = "1. RECEIVER MODE (OnePlus Pad 2)"
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
         }
 
-        val qualityGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.VERTICAL
-        }
-
-        Quality.entries.forEach { quality ->
-            val button = RadioButton(this).apply {
-                text = quality.label
-                isChecked = quality == Quality.HIGH
-                setOnClickListener {
-                    selectedQuality = quality
-                }
+        val startReceiverBtn = Button(this).apply {
+            text = "Open Fullscreen 7:5 Receiver"
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, ReceiverActivity::class.java))
             }
-            qualityGroup.addView(button)
         }
 
-        val senderButton = Button(this).apply { text = "START SENDER" }
+        val senderHeader = TextView(this).apply {
+            text = "2. SENDER MODE (OnePlus 13)"
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(0, 48, 0, 8)
+        }
 
         ipInput = EditText(this).apply {
-            hint = "Pad 2 IP address (optional - auto-detected if blank)"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            hint = "Enter Receiver IP (e.g. 192.168.x.x)"
+            setText(savedIp)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            inputType = InputType.TYPE_CLASS_PHONE
         }
 
-        val receiverButton = Button(this).apply { text = "START RECEIVER" }
+        highQualityCheck = CheckBox(this).apply {
+            text = "High Res 1680x1200 (Unchecked = 1400x1000)"
+            setTextColor(Color.LTGRAY)
+        }
 
-        root.addView(title)
-        root.addView(description)
-        root.addView(qualityLabel)
-        root.addView(qualityGroup)
-        root.addView(senderButton)
-        root.addView(ipInput)
-        root.addView(receiverButton)
-
-        val scrollView = ScrollView(this)
-
-        scrollView.addView(
-            root,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-
-        setContentView(scrollView)
-
-        senderButton.setOnClickListener { startSenderFlow() }
-
-        receiverButton.setOnClickListener {
-            try {
-                startActivity(Intent(this, ReceiverActivity::class.java))
-            } catch (e: Exception) {
-                Toast.makeText(this, "Receiver error: ${e.message}", Toast.LENGTH_LONG).show()
+        val enableTouchBtn = Button(this).apply {
+            text = "Enable Remote Touch Control (Accessibility)"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                Toast.makeText(this@MainActivity, "Enable WirelessMonitor under Downloaded Apps", Toast.LENGTH_LONG).show()
             }
         }
-    }
 
-    private fun startSenderFlow() {
-
-        val manualIp = ipInput.text.toString().trim()
-
-        if (manualIp.isNotEmpty()) {
-            proceedWithAudioPermission()
-            return
+        val startSenderBtn = Button(this).apply {
+            text = "Start Low-Latency UDP Stream"
+            setOnClickListener {
+                val targetIp = ipInput.text.toString().trim()
+                if (targetIp.length < 7) {
+                    Toast.makeText(this@MainActivity, "Enter valid Pad 2 IP address", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                prefs.edit().putString("last_ip", targetIp).apply()
+                requestPermissionsAndCapture()
+            }
         }
 
-        Toast.makeText(this, "Looking for the Pad on Wi-Fi...", Toast.LENGTH_SHORT).show()
-
-        NsdHelper.discoverService(
-            context = this,
-            onFound = { host, _ ->
-                runOnUiThread {
-                    ipInput.setText(host)
-                    Toast.makeText(this, "Found Pad 2 at $host", Toast.LENGTH_SHORT).show()
-                    proceedWithAudioPermission()
+        val stopSenderBtn = Button(this).apply {
+            text = "Stop Stream"
+            setOnClickListener {
+                val stopIntent = Intent(this@MainActivity, ScreenCaptureService::class.java).apply {
+                    action = ScreenCaptureService.ACTION_STOP
                 }
-            },
-            onFailure = {
-                runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        "Couldn't auto-find the Pad. Make sure START RECEIVER is open on the Pad and both devices are on the same Wi-Fi, or type the Pad's IP manually.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+                startService(stopIntent)
+                statusText.text = "Status: Stopped"
             }
-        )
+        }
+
+        statusText = TextView(this).apply {
+            text = "Tip: Connect Pad 2 to OnePlus 13 5GHz Hotspot for 1ms latency."
+            textSize = 13f
+            setTextColor(Color.parseColor("#B0BEC5"))
+            setPadding(0, 32, 0, 0)
+            gravity = Gravity.START
+        }
+
+        container.addView(title)
+        container.addView(localIpLabel)
+        container.addView(receiverHeader)
+        container.addView(startReceiverBtn)
+        container.addView(senderHeader)
+        container.addView(ipInput)
+        container.addView(highQualityCheck)
+        container.addView(enableTouchBtn)
+        container.addView(startSenderBtn)
+        container.addView(stopSenderBtn)
+        container.addView(statusText)
+
+        scroll.addView(container)
+        setContentView(scroll)
     }
 
-    private fun proceedWithAudioPermission() {
-
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.RECORD_AUDIO),
-                AUDIO_PERMISSION_REQUEST
-            )
+    private fun requestPermissionsAndCapture() {
+        val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = needed.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_PERMISSIONS)
         } else {
-            requestScreenCapture()
+            launchMediaProjectionPrompt()
         }
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-
-        if (requestCode == AUDIO_PERMISSION_REQUEST) {
-            requestScreenCapture()
+        if (requestCode == REQ_PERMISSIONS) {
+            launchMediaProjectionPrompt()
         }
     }
 
-    private fun requestScreenCapture() {
-        try {
-            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            startActivityForResult(manager.createScreenCaptureIntent(), SCREEN_CAPTURE_REQUEST)
-        } catch (e: Exception) {
-            Toast.makeText(this, "Screen capture error: ${e.message}", Toast.LENGTH_LONG).show()
-        }
+    private fun launchMediaProjectionPrompt() {
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
     }
 
-    @Deprecated("Compatibility with older Android versions")
+    @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-
-        if (requestCode != SCREEN_CAPTURE_REQUEST) return
-
-        if (resultCode != RESULT_OK || data == null) {
-            Toast.makeText(this, "Screen capture permission denied.", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        val ip = ipInput.text.toString().trim()
-
-        if (ip.isEmpty()) {
-            Toast.makeText(this, "Enter or auto-find the Pad 2 IP address first.", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        try {
+        if (requestCode == REQ_MEDIA_PROJECTION && resultCode == RESULT_OK && data != null) {
+            val targetIp = ipInput.text.toString().trim()
             val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                action = ScreenCaptureService.ACTION_START
                 putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(ScreenCaptureService.EXTRA_DATA, data)
-                putExtra(ScreenCaptureService.EXTRA_RECEIVER_IP, ip)
-                putExtra(ScreenCaptureService.EXTRA_MAX_DIMENSION, selectedQuality.maxDimension)
-                putExtra(ScreenCaptureService.EXTRA_VIDEO_BITRATE, selectedQuality.bitrate)
+                putExtra(ScreenCaptureService.EXTRA_TARGET_IP, targetIp)
+                putExtra(ScreenCaptureService.EXTRA_HIGH_QUALITY, highQualityCheck.isChecked)
             }
-
-            startForegroundService(serviceIntent)
-
-            Toast.makeText(this, "Sender started.", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Toast.makeText(this, "Sender error: ${e.message}", Toast.LENGTH_LONG).show()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+            statusText.text = "Status: Streaming 7:5 UDP to $targetIp"
         }
+    }
+
+    private fun getLocalIpAddress(): String {
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val intf = interfaces.nextElement()
+                val addrs = intf.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                        return addr.hostAddress ?: "Unknown"
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return "Connect Wi-Fi / Hotspot"
     }
 }

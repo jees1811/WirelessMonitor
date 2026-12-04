@@ -1,130 +1,83 @@
 package com.wirelessmonitor
 
 import android.content.Context
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
-import android.view.Surface
-import android.view.TextureView
+import android.util.AttributeSet
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 
-class VideoReceiverView(
-    context: Context
-) : TextureView(context),
-    TextureView.SurfaceTextureListener {
+class VideoReceiverView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : SurfaceView(context, attrs, defStyleAttr), SurfaceHolder.Callback {
 
-    enum class FillMode {
-        FIT,
-        FILL
-    }
+    private var videoWidth: Int = 1400
+    private var videoHeight: Int = 1000
 
-    private var receiver: VideoReceiver? = null
-
-    private var videoWidth = 0
-    private var videoHeight = 0
-
-    var fillMode: FillMode = FillMode.FIT
-        set(value) {
-            field = value
-            applyTransform()
-        }
-
-    var onStatus: ((String) -> Unit)? = null
+    var onSurfaceReady: ((SurfaceHolder) -> Unit)? = null
+    var onSurfaceDestroyed: (() -> Unit)? = null
+    var onNormalizedTouch: ((action: Int, normX: Float, normY: Float) -> Unit)? = null
 
     init {
-        surfaceTextureListener = this
+        holder.addCallback(this)
+        keepScreenOn = true
     }
 
-    fun start() {}
-
-    fun stop() {
-        receiver?.stop()
-        receiver = null
+    fun setVideoAspectRatio(width: Int, height: Int) {
+        if (width > 0 && height > 0 && (videoWidth != width || videoHeight != height)) {
+            videoWidth = width
+            videoHeight = height
+            post { requestLayout() }
+        }
     }
 
-    override fun onSurfaceTextureAvailable(
-        surfaceTexture: SurfaceTexture,
-        width: Int,
-        height: Int
-    ) {
-        val surface = Surface(surfaceTexture)
-
-        receiver = VideoReceiver(
-            surface = surface,
-            onVideoSize = { w, h ->
-                videoWidth = w
-                videoHeight = h
-                applyTransform()
-            },
-            onStatus = { status ->
-                onStatus?.invoke(status)
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (width > 0 && height > 0) {
+            val normX = (event.x / width.toFloat()).coerceIn(0f, 1f)
+            val normY = (event.y / height.toFloat()).coerceIn(0f, 1f)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> onNormalizedTouch?.invoke(0, normX, normY)
+                MotionEvent.ACTION_MOVE -> onNormalizedTouch?.invoke(2, normX, normY)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onNormalizedTouch?.invoke(1, normX, normY)
             }
-        )
-
-        receiver?.start()
-    }
-
-    override fun onSurfaceTextureSizeChanged(
-        surfaceTexture: SurfaceTexture,
-        width: Int,
-        height: Int
-    ) {
-        applyTransform()
-    }
-
-    override fun onSurfaceTextureDestroyed(
-        surfaceTexture: SurfaceTexture
-    ): Boolean {
-        receiver?.stop()
-        receiver = null
+        }
         return true
     }
 
-    override fun onSurfaceTextureUpdated(
-        surfaceTexture: SurfaceTexture
-    ) {}
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val availableWidth = MeasureSpec.getSize(widthMeasureSpec)
+        val availableHeight = MeasureSpec.getSize(heightMeasureSpec)
 
-    private fun applyTransform() {
-
-        if (videoWidth == 0 || videoHeight == 0) return
-
-        val viewWidth = width
-        val viewHeight = height
-
-        if (viewWidth == 0 || viewHeight == 0) return
-
-        val viewAspect = viewWidth.toFloat() / viewHeight
-        val videoAspect = videoWidth.toFloat() / videoHeight
-
-        var scaleX = 1f
-        var scaleY = 1f
-
-        when (fillMode) {
-
-            FillMode.FILL -> {
-                if (videoAspect > viewAspect) {
-                    scaleX = videoAspect / viewAspect
-                } else {
-                    scaleY = viewAspect / videoAspect
-                }
-            }
-
-            FillMode.FIT -> {
-                if (videoAspect > viewAspect) {
-                    scaleY = viewAspect / videoAspect
-                } else {
-                    scaleX = videoAspect / viewAspect
-                }
-            }
+        if (availableWidth == 0 || availableHeight == 0 || videoWidth == 0 || videoHeight == 0) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            return
         }
 
-        val matrix = Matrix()
+        val targetRatio = videoWidth.toFloat() / videoHeight.toFloat()
+        val viewRatio = availableWidth.toFloat() / availableHeight.toFloat()
 
-        matrix.setScale(
-            scaleX,
-            scaleY,
-            viewWidth / 2f,
-            viewHeight / 2f
-        )
+        val finalWidth: Int
+        val finalHeight: Int
 
-        setTransform(matrix)
+        if (viewRatio > targetRatio) {
+            finalHeight = availableHeight
+            finalWidth = (availableHeight * targetRatio).toInt()
+        } else {
+            finalWidth = availableWidth
+            finalHeight = (availableWidth / targetRatio).toInt()
+        }
+
+        setMeasuredDimension(finalWidth, finalHeight)
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        onSurfaceReady?.invoke(holder)
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        onSurfaceDestroyed?.invoke()
     }
 }

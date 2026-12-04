@@ -1,128 +1,83 @@
 package com.wirelessmonitor
 
 import android.app.Activity
-import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.TextView
 
 class ReceiverActivity : Activity() {
 
-    private lateinit var videoView: VideoReceiverView
-    private lateinit var statusText: TextView
-    private lateinit var modeButton: Button
+    companion object {
+        const val EXTRA_PORT = "udp_port"
+    }
+
+    private var receiverView: VideoReceiverView? = null
+    private var videoReceiver: VideoReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        val port = intent.getIntExtra(EXTRA_PORT, ScreenCaptureService.DEFAULT_UDP_PORT)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        videoView = VideoReceiverView(this)
-
-        statusText = TextView(this).apply {
-            text = "Starting..."
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
         }
 
-        modeButton = Button(this).apply {
-            text = "Fit"
-            alpha = 0.6f
-        }
-
-        val root = FrameLayout(this)
-        root.setBackgroundColor(Color.BLACK)
-
-        root.addView(
-            videoView,
-            FrameLayout.LayoutParams(
+        val view = VideoReceiverView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
             )
-        )
-
-        root.addView(
-            statusText,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.CENTER
+            onSurfaceReady = { holder: SurfaceHolder ->
+                startReceiver(holder, port)
             }
-        )
-
-        root.addView(
-            modeButton,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                topMargin = 24
-                rightMargin = 24
+            onSurfaceDestroyed = {
+                videoReceiver?.stop()
+                videoReceiver = null
             }
-        )
+            onNormalizedTouch = { action, normX, normY ->
+                videoReceiver?.sendTouch(action, normX, normY)
+            }
+        }
 
+        receiverView = view
+        root.addView(view)
         setContentView(root)
-
-        hideSystemBars()
-
-        videoView.onStatus = { status ->
-            runOnUiThread {
-                statusText.text = status
-                statusText.visibility =
-                    if (status == "Connected") View.GONE else View.VISIBLE
-            }
-        }
-
-        videoView.fillMode = VideoReceiverView.FillMode.FIT
-
-        modeButton.setOnClickListener {
-            videoView.fillMode = if (videoView.fillMode == VideoReceiverView.FillMode.FIT) {
-                modeButton.text = "Fill"
-                VideoReceiverView.FillMode.FILL
-            } else {
-                modeButton.text = "Fit"
-                VideoReceiverView.FillMode.FIT
-            }
-        }
-
-        videoView.start()
-
-        NsdHelper.registerService(this, VideoReceiver.VIDEO_PORT)
+        enterFullscreen()
     }
 
-    private fun hideSystemBars() {
-        window.insetsController?.let { controller ->
-            controller.hide(
-                WindowInsets.Type.statusBars() or
-                        WindowInsets.Type.navigationBars()
-            )
-            controller.systemBarsBehavior =
-                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        }
+    private fun startReceiver(holder: SurfaceHolder, port: Int) {
+        videoReceiver?.stop()
+        videoReceiver = VideoReceiver(holder.surface, port) { w, h ->
+            receiverView?.setVideoAspectRatio(w, h)
+        }.also { it.start() }
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            hideSystemBars()
+    private fun enterFullscreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let {
+                it.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                )
         }
     }
 
     override fun onDestroy() {
-        NsdHelper.unregisterService(this)
-        videoView.stop()
+        videoReceiver?.stop()
         super.onDestroy()
     }
 }
