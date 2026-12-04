@@ -60,6 +60,17 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/remote_input_service_config" />
         </service>
+
+        <service
+            android:name=".StreamTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_media_play"
+            android:label="WirelessMonitor"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

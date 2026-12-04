@@ -12,6 +12,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -29,10 +30,12 @@ class ReceiverActivity : Activity() {
     private var receiverView: VideoReceiverView? = null
     private var videoReceiver: VideoReceiver? = null
     private var hudText: TextView? = null
-    private var exitBtn: TextView? = null
+    private var controlsBar: LinearLayout? = null
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private val beaconRunning = AtomicBoolean(false)
+    private var touchEnabled = true
+    private var audioMuted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,17 +59,15 @@ class ReceiverActivity : Activity() {
                 videoReceiver?.stop()
                 videoReceiver = null
             }
-            onNormalizedTouch = { action, normX, normY ->
-                videoReceiver?.sendTouch(action, normX, normY)
+            onNormalizedTouch = { action, pointerId, normX, normY ->
+                if (touchEnabled) {
+                    videoReceiver?.sendTouch(action, pointerId, normX, normY)
+                }
             }
         }
 
-        val exit = TextView(this).apply {
-            text = "✕ Exit"
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#66000000"))
-            setPadding(20, 10, 20, 10)
+        val leftControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -74,8 +75,56 @@ class ReceiverActivity : Activity() {
             ).apply {
                 setMargins(16, 16, 16, 16)
             }
+        }
+
+        fun makePill(label: String, textColor: Int, addMargin: Boolean): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = 12f
+                setTextColor(textColor)
+                setBackgroundColor(Color.parseColor("#66000000"))
+                setPadding(18, 10, 18, 10)
+                if (addMargin) {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginStart = 10 }
+                }
+            }
+        }
+
+        val exit = makePill("✕ Exit", Color.WHITE, false).apply {
             setOnClickListener { finish() }
         }
+
+        val touchToggle = makePill("Touch: ON", Color.parseColor("#80CBC4"), true).apply {
+            setOnClickListener {
+                touchEnabled = !touchEnabled
+                text = if (touchEnabled) "Touch: ON" else "Touch: OFF"
+                setTextColor(if (touchEnabled) Color.parseColor("#80CBC4") else Color.GRAY)
+            }
+        }
+
+        val scaleToggle = makePill("Scale: FIT", Color.parseColor("#FFE082"), true).apply {
+            setOnClickListener {
+                val nextMode = receiverView?.cycleScaleMode() ?: VideoReceiverView.ScaleMode.FIT
+                text = "Scale: ${nextMode.name}"
+            }
+        }
+
+        val muteToggle = makePill("Sound: ON", Color.parseColor("#B9F6CA"), true).apply {
+            setOnClickListener {
+                audioMuted = !audioMuted
+                videoReceiver?.setMuted(audioMuted)
+                text = if (audioMuted) "Sound: OFF" else "Sound: ON"
+                setTextColor(if (audioMuted) Color.GRAY else Color.parseColor("#B9F6CA"))
+            }
+        }
+
+        leftControls.addView(exit)
+        leftControls.addView(touchToggle)
+        leftControls.addView(scaleToggle)
+        leftControls.addView(muteToggle)
 
         val hud = TextView(this).apply {
             text = "Waiting for OnePlus 13..."
@@ -93,20 +142,26 @@ class ReceiverActivity : Activity() {
             setOnClickListener {
                 val nextAlpha = if (alpha > 0.5f) 0.12f else 1.0f
                 alpha = nextAlpha
-                exitBtn?.alpha = nextAlpha
+                controlsBar?.alpha = nextAlpha
             }
         }
 
         receiverView = view
         hudText = hud
-        exitBtn = exit
+        controlsBar = leftControls
         root.addView(view)
-        root.addView(exit)
+        root.addView(leftControls)
         root.addView(hud)
         setContentView(root)
         enterFullscreen()
         registerNsdService(port)
         startUdpBeacon(port)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        enterFullscreen()
+        videoReceiver?.triggerReconnectBurst()
     }
 
     private fun startUdpBeacon(port: Int) {
@@ -159,12 +214,27 @@ class ReceiverActivity : Activity() {
             onResolutionChanged = { w, h ->
                 receiverView?.setVideoAspectRatio(w, h)
             },
-            onStatsUpdated = { fps, pingMs, mbps ->
+            onStatsUpdated = { fps, pingMs, mbps, audioMode, battPct, tempTenths ->
                 runOnUiThread {
-                    hudText?.text = String.format("%d FPS | %d ms | %.1f Mbps", fps, pingMs, mbps)
+                    val thermal = if (battPct > 0 || tempTenths > 0) {
+                        String.format(" | %.1f°C %d%%", tempTenths / 10f, battPct)
+                    } else {
+                        ""
+                    }
+                    hudText?.text = String.format(
+                        "%d FPS | %d ms | %.1f Mbps | %s%s",
+                        fps,
+                        pingMs,
+                        mbps,
+                        audioMode,
+                        thermal
+                    )
                 }
             }
-        ).also { it.start() }
+        ).also {
+            it.setMuted(audioMuted)
+            it.start()
+        }
     }
 
     private fun enterFullscreen() {

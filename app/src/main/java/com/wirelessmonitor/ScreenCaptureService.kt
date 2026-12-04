@@ -4,11 +4,14 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
@@ -21,6 +24,7 @@ import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -39,13 +43,19 @@ import java.util.concurrent.atomic.AtomicInteger
 class ScreenCaptureService : Service() {
 
     companion object {
+        @Volatile
+        var isStreamingActive: Boolean = false
+
         const val ACTION_START = "com.wirelessmonitor.ACTION_START"
         const val ACTION_STOP = "com.wirelessmonitor.ACTION_STOP"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "data"
         const val EXTRA_TARGET_IP = "target_ip"
         const val EXTRA_UDP_PORT = "udp_port"
-        const val EXTRA_HIGH_QUALITY = "high_quality"
+        const val EXTRA_WIDTH = "stream_width"
+        const val EXTRA_HEIGHT = "stream_height"
+        const val EXTRA_BITRATE = "max_bitrate"
+        const val EXTRA_FPS = "stream_fps"
 
         const val DEFAULT_UDP_PORT = 50000
         const val DISCOVERY_BEACON_PORT = 50001
@@ -61,17 +71,21 @@ class ScreenCaptureService : Service() {
         const val PACKET_HEARTBEAT: Byte = 0x07
         const val PACKET_HEARTBEAT_ACK: Byte = 0x08
         const val PACKET_CODEC_CSD: Byte = 0x09
+        const val PACKET_AUDIO_OPUS: Byte = 0x0A
+        const val PACKET_VIDEO_FEC: Byte = 0x0B
     }
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var videoEncoder: MediaCodec? = null
+    private var audioEncoder: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var audioRecord: AudioRecord? = null
 
     private var udpSocket: DatagramSocket? = null
     private var targetAddress: InetAddress? = null
     private var targetPort: Int = DEFAULT_UDP_PORT
+    private val socketSendLock = Any()
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -82,6 +96,8 @@ class ScreenCaptureService : Service() {
 
     private var streamWidth = 1400
     private var streamHeight = 1000
+    private var streamFps = 60
+    private var actualFps = 60
     private var maxBitrate = 14_000_000
     private var currentBitrate = 14_000_000
     private var useHevc = true
@@ -114,22 +130,16 @@ class ScreenCaptureService : Service() {
         }
         val targetIp = intent?.getStringExtra(EXTRA_TARGET_IP) ?: return START_NOT_STICKY
         targetPort = intent?.getIntExtra(EXTRA_UDP_PORT, DEFAULT_UDP_PORT) ?: DEFAULT_UDP_PORT
-        val highQuality = intent?.getBooleanExtra(EXTRA_HIGH_QUALITY, false) ?: false
 
-        // Cleanly terminate any existing session before starting a fresh one
         if (isRunning.get()) {
             stopStreaming()
         }
 
-        if (highQuality) {
-            streamWidth = 1680
-            streamHeight = 1200
-            maxBitrate = 18_000_000
-        } else {
-            streamWidth = 1400
-            streamHeight = 1000
-            maxBitrate = 14_000_000
-        }
+        streamWidth = intent?.getIntExtra(EXTRA_WIDTH, 1400) ?: 1400
+        streamHeight = intent?.getIntExtra(EXTRA_HEIGHT, 1000) ?: 1000
+        maxBitrate = intent?.getIntExtra(EXTRA_BITRATE, 14_000_000) ?: 14_000_000
+        streamFps = (intent?.getIntExtra(EXTRA_FPS, 60) ?: 60).coerceIn(60, 120)
+        actualFps = streamFps
         currentBitrate = maxBitrate
 
         startForegroundCompat()
@@ -151,20 +161,34 @@ class ScreenCaptureService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
 
-        val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val stopIntent = Intent(this, ScreenCaptureService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val stopPendingIntent = PendingIntent.getService(this, 1002, stopIntent, piFlags)
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("WirelessMonitor Active")
-                .setContentText("Streaming 7:5 adaptive video, audio & touch")
-                .setSmallIcon(android.R.drawable.ic_media_play)
-                .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("WirelessMonitor Active")
-                .setContentText("Streaming 7:5 adaptive video, audio & touch")
-                .setSmallIcon(android.R.drawable.ic_media_play)
-                .build()
         }
+
+        builder
+            .setContentTitle("WirelessMonitor Active")
+            .setContentText("Streaming ${streamWidth}x${streamHeight} @ ${streamFps} FPS (Opus + FEC)")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val stopAction = Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                "Stop Stream",
+                stopPendingIntent
+            ).build()
+            builder.addAction(stopAction)
+        }
+
+        val notification = builder.build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -195,15 +219,29 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun getBatteryTelemetry(): Pair<Int, Int> {
+        return try {
+            val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
+            val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+            Pair(pct.coerceIn(0, 100), tempTenths.coerceIn(0, 1500))
+        } catch (_: Exception) {
+            Pair(0, 0)
+        }
+    }
+
     private fun startStreaming(resultCode: Int, data: Intent, targetIp: String) {
         isRunning.set(true)
+        isStreamingActive = true
         acquireLocks()
 
         Thread({
             try {
                 targetAddress = InetAddress.getByName(targetIp)
                 udpSocket = DatagramSocket().apply {
-                    sendBufferSize = 512 * 1024
+                    sendBufferSize = 1024 * 1024
                     trafficClass = 0x10
                 }
 
@@ -214,7 +252,7 @@ class ScreenCaptureService : Service() {
 
                 setupVideoEncoder()
                 virtualDisplay = projection?.createVirtualDisplay(
-                    "WirelessMonitor7x5",
+                    "WirelessMonitorStream",
                     streamWidth,
                     streamHeight,
                     240,
@@ -236,31 +274,58 @@ class ScreenCaptureService : Service() {
     }
 
     private fun setupVideoEncoder() {
+        val fpsCandidates = listOf(streamFps, 60).distinct()
         val mimeTypes = listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
 
-        for (mime in mimeTypes) {
-            try {
-                val format = MediaFormat.createVideoFormat(mime, streamWidth, streamHeight).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, currentBitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-                    setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        setInteger(MediaFormat.KEY_LATENCY, 1)
+        for (fps in fpsCandidates) {
+            for (mime in mimeTypes) {
+                var codec: MediaCodec? = null
+                try {
+                    val format = MediaFormat.createVideoFormat(mime, streamWidth, streamHeight).apply {
+                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                        setInteger(MediaFormat.KEY_BIT_RATE, currentBitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            setInteger(MediaFormat.KEY_LATENCY, 1)
+                        }
                     }
+                    codec = MediaCodec.createEncoderByType(mime)
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    inputSurface = codec.createInputSurface()
+                    codec.start()
+                    videoEncoder = codec
+                    useHevc = (mime == MediaFormat.MIMETYPE_VIDEO_HEVC)
+                    actualFps = fps
+                    sendStreamMetadata()
+                    return
+                } catch (_: Exception) {
+                    try { codec?.release() } catch (_: Exception) {}
                 }
-                val codec = MediaCodec.createEncoderByType(mime)
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                inputSurface = codec.createInputSurface()
-                codec.start()
-                videoEncoder = codec
-                useHevc = (mime == MediaFormat.MIMETYPE_VIDEO_HEVC)
-                sendStreamMetadata()
-                return
-            } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun setupOpusAudioEncoder(): MediaCodec? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        var codec: MediaCodec? = null
+        return try {
+            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, 48000, 2).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192)
+            }
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+            codec
+        } catch (_: Exception) {
+            try { codec?.release() } catch (_: Exception) {}
+            null
         }
     }
 
@@ -284,11 +349,12 @@ class ScreenCaptureService : Service() {
     private fun sendStreamMetadata() {
         val csd = cachedConfigNal
         val csdLen = csd?.size ?: 0
-        val meta = ByteBuffer.allocate(13 + csdLen).apply {
+        val meta = ByteBuffer.allocate(17 + csdLen).apply {
             put(if (useHevc) 1.toByte() else 0.toByte())
             putInt(streamWidth)
             putInt(streamHeight)
             putInt(currentBitrate)
+            putInt(actualFps)
             if (csd != null && csdLen > 0) {
                 put(csd)
             }
@@ -301,7 +367,7 @@ class ScreenCaptureService : Service() {
         val encoder = videoEncoder ?: return
 
         while (isRunning.get()) {
-            val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 10_000)
+            val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 8_000)
             if (outIndex >= 0) {
                 val encodedBuffer = encoder.getOutputBuffer(outIndex)
                 if (encodedBuffer != null && bufferInfo.size > 0) {
@@ -344,14 +410,15 @@ class ScreenCaptureService : Service() {
                             videoEncoder?.setParameters(params)
                         }
                         PACKET_TOUCH -> {
-                            if (packet.length >= 10) {
-                                val bb = ByteBuffer.wrap(buf, 1, 9)
+                            if (packet.length >= 11) {
+                                val bb = ByteBuffer.wrap(buf, 1, 10)
                                 val action = bb.get().toInt()
+                                val pointerId = bb.get().toInt() and 0xFF
                                 val normX = bb.float
                                 val normY = bb.float
                                 val ratio = streamWidth.toFloat() / streamHeight.toFloat()
                                 mainHandler.post {
-                                    RemoteInputService.instance?.handleRemoteTouch(action, normX, normY, ratio)
+                                    RemoteInputService.instance?.handleRemoteTouch(action, pointerId, normX, normY, ratio)
                                 }
                             }
                         }
@@ -361,14 +428,19 @@ class ScreenCaptureService : Service() {
                                 val clientTs = bb.long
                                 val dropped = bb.int
                                 adjustBitrate(dropped)
+                                val (battPct, tempTenths) = getBatteryTelemetry()
 
-                                val ack = ByteBuffer.allocate(13).apply {
+                                val ack = ByteBuffer.allocate(16).apply {
                                     put(PACKET_HEARTBEAT_ACK)
                                     putLong(clientTs)
                                     putInt(currentBitrate)
+                                    put(battPct.toByte())
+                                    putShort(tempTenths.toShort())
                                 }.array()
                                 targetAddress?.let { addr ->
-                                    socket.send(DatagramPacket(ack, ack.size, addr, targetPort))
+                                    synchronized(socketSendLock) {
+                                        socket.send(DatagramPacket(ack, ack.size, addr, targetPort))
+                                    }
                                 }
                             }
                         }
@@ -401,12 +473,15 @@ class ScreenCaptureService : Service() {
                     .setChannelMask(channelConfig)
                     .build()
 
+                val opusCodec = setupOpusAudioEncoder()
+                audioEncoder = opusCodec
+
                 val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
-                val chunkBytes = 1920
+                val chunkBytes = if (opusCodec != null) 1920 else 1280
 
                 val recorder = AudioRecord.Builder()
                     .setAudioFormat(audioFormat)
-                    .setBufferSizeInBytes(maxOf(minBuf, chunkBytes * 2))
+                    .setBufferSizeInBytes(maxOf(minBuf, chunkBytes * 4))
                     .setAudioPlaybackCaptureConfig(config)
                     .build()
 
@@ -414,10 +489,48 @@ class ScreenCaptureService : Service() {
                 recorder.startRecording()
 
                 val pcmBuf = ByteArray(chunkBytes)
+                val outInfo = MediaCodec.BufferInfo()
+                var totalSamples = 0L
+
                 while (isRunning.get()) {
                     val read = recorder.read(pcmBuf, 0, pcmBuf.size)
-                    if (read > 0) {
-                        val payload = if (read == pcmBuf.size) pcmBuf else pcmBuf.copyOf(read)
+                    if (read <= 0) continue
+
+                    val encoder = audioEncoder
+                    if (encoder != null) {
+                        try {
+                            val inIdx = encoder.dequeueInputBuffer(5_000)
+                            if (inIdx >= 0) {
+                                val inBuf = encoder.getInputBuffer(inIdx)
+                                inBuf?.clear()
+                                inBuf?.put(pcmBuf, 0, read)
+                                val ptsUs = (totalSamples * 1_000_000L) / sampleRate
+                                encoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                                totalSamples += (read / 4)
+                            }
+
+                            var outIdx = encoder.dequeueOutputBuffer(outInfo, 0)
+                            while (outIdx >= 0) {
+                                val outBuf = encoder.getOutputBuffer(outIdx)
+                                val isConfig = (outInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                if (!isConfig && outBuf != null && outInfo.size > 0) {
+                                    outBuf.position(outInfo.offset)
+                                    outBuf.limit(outInfo.offset + outInfo.size)
+                                    val opusBytes = ByteArray(outInfo.size)
+                                    outBuf.get(opusBytes)
+                                    val afid = audioFrameCounter.incrementAndGet()
+                                    sendPacketized(PACKET_AUDIO_OPUS, afid, outInfo.presentationTimeUs, opusBytes)
+                                }
+                                encoder.releaseOutputBuffer(outIdx, false)
+                                outIdx = encoder.dequeueOutputBuffer(outInfo, 0)
+                            }
+                        } catch (_: Exception) {
+                            try { encoder.stop(); encoder.release() } catch (_: Exception) {}
+                            audioEncoder = null
+                        }
+                    } else {
+                        val safeLen = minOf(read, 1280)
+                        val payload = pcmBuf.copyOf(safeLen)
                         val afid = audioFrameCounter.incrementAndGet()
                         sendPacketized(PACKET_AUDIO, afid, System.nanoTime() / 1000L, payload)
                     }
@@ -432,11 +545,21 @@ class ScreenCaptureService : Service() {
         val socket = udpSocket ?: return
         val addr = targetAddress ?: return
         val totalChunks = ((data.size + MAX_UDP_PAYLOAD - 1) / MAX_UDP_PAYLOAD).coerceAtLeast(1)
+        val emitFec = (type == PACKET_VIDEO && totalChunks in 2..64)
+        val parityBuf = if (emitFec) ByteArray(MAX_UDP_PAYLOAD) else null
+        var parityLenXor = 0
 
         for (chunkIdx in 0 until totalChunks) {
             val start = chunkIdx * MAX_UDP_PAYLOAD
             val end = minOf(start + MAX_UDP_PAYLOAD, data.size)
             val payloadLen = end - start
+
+            if (parityBuf != null) {
+                parityLenXor = parityLenXor xor payloadLen
+                for (i in 0 until payloadLen) {
+                    parityBuf[i] = (parityBuf[i].toInt() xor data[start + i].toInt()).toByte()
+                }
+            }
 
             val packetBuf = ByteBuffer.allocate(17 + payloadLen).apply {
                 put(type)
@@ -449,16 +572,38 @@ class ScreenCaptureService : Service() {
 
             val raw = packetBuf.array()
             try {
-                socket.send(DatagramPacket(raw, raw.size, addr, targetPort))
+                synchronized(socketSendLock) {
+                    socket.send(DatagramPacket(raw, raw.size, addr, targetPort))
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        if (parityBuf != null) {
+            val fecBuf = ByteBuffer.allocate(17 + parityBuf.size).apply {
+                put(PACKET_VIDEO_FEC)
+                putInt(frameId)
+                putShort(parityLenXor.toShort())
+                putShort(totalChunks.toShort())
+                putLong(ptsUs)
+                put(parityBuf)
+            }
+            val fecRaw = fecBuf.array()
+            try {
+                synchronized(socketSendLock) {
+                    socket.send(DatagramPacket(fecRaw, fecRaw.size, addr, targetPort))
+                }
             } catch (_: Exception) {
             }
         }
     }
 
     private fun stopStreaming() {
+        isStreamingActive = false
         if (!isRunning.getAndSet(false)) return
         try { mediaProjection?.unregisterCallback(projectionCallback) } catch (_: Exception) {}
         try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
+        try { audioEncoder?.stop(); audioEncoder?.release() } catch (_: Exception) {}
         try { virtualDisplay?.release() } catch (_: Exception) {}
         try { videoEncoder?.stop(); videoEncoder?.release() } catch (_: Exception) {}
         try { inputSurface?.release() } catch (_: Exception) {}
