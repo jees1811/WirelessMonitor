@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -35,6 +37,10 @@ class MainActivity : Activity() {
     private lateinit var ipInput: EditText
     private lateinit var highQualityCheck: CheckBox
     private lateinit var statusText: TextView
+    private lateinit var autoDiscoverBtn: Button
+
+    private var nsdManager: NsdManager? = null
+    private var discoveryListener: NsdManager.DiscoveryListener? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,8 +93,13 @@ class MainActivity : Activity() {
             setPadding(0, 48, 0, 8)
         }
 
+        autoDiscoverBtn = Button(this).apply {
+            text = "Searching for OnePlus Pad 2..."
+            isEnabled = false
+        }
+
         ipInput = EditText(this).apply {
-            hint = "Enter Receiver IP (e.g. 192.168.x.x)"
+            hint = "Or enter Receiver IP manually"
             setText(savedIp)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
@@ -113,7 +124,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val targetIp = ipInput.text.toString().trim()
                 if (targetIp.length < 7) {
-                    Toast.makeText(this@MainActivity, "Enter valid Pad 2 IP address", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Enter or auto-detect Pad 2 IP", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
                 prefs.edit().putString("last_ip", targetIp).apply()
@@ -133,7 +144,7 @@ class MainActivity : Activity() {
         }
 
         statusText = TextView(this).apply {
-            text = "Tip: Connect Pad 2 to OnePlus 13 5GHz Hotspot for 1ms latency."
+            text = "Tip: Tap the top-right FPS/Ping HUD on Pad 2 to dim or brighten it."
             textSize = 13f
             setTextColor(Color.parseColor("#B0BEC5"))
             setPadding(0, 32, 0, 0)
@@ -145,6 +156,7 @@ class MainActivity : Activity() {
         container.addView(receiverHeader)
         container.addView(startReceiverBtn)
         container.addView(senderHeader)
+        container.addView(autoDiscoverBtn)
         container.addView(ipInput)
         container.addView(highQualityCheck)
         container.addView(enableTouchBtn)
@@ -154,6 +166,45 @@ class MainActivity : Activity() {
 
         scroll.addView(container)
         setContentView(scroll)
+        startNsdDiscovery()
+    }
+
+    private fun startNsdDiscovery() {
+        try {
+            val manager = getSystemService(NSD_SERVICE) as NsdManager
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {}
+                override fun onServiceFound(service: NsdServiceInfo) {
+                    if (service.serviceType.contains("wirelessmonitor")) {
+                        @Suppress("DEPRECATION")
+                        manager.resolveService(service, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                                @Suppress("DEPRECATION")
+                                val hostIp = serviceInfo.host?.hostAddress ?: return
+                                runOnUiThread {
+                                    ipInput.setText(hostIp)
+                                    autoDiscoverBtn.text = "Found Pad 2 ($hostIp) — Tap to Stream"
+                                    autoDiscoverBtn.isEnabled = true
+                                    autoDiscoverBtn.setOnClickListener {
+                                        getSharedPreferences("wm_prefs", Context.MODE_PRIVATE)
+                                            .edit().putString("last_ip", hostIp).apply()
+                                        requestPermissionsAndCapture()
+                                    }
+                                }
+                            }
+                        })
+                    }
+                }
+                override fun onServiceLost(service: NsdServiceInfo) {}
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            }
+            manager.discoverServices(ReceiverActivity.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            nsdManager = manager
+            discoveryListener = listener
+        } catch (_: Exception) {}
     }
 
     private fun requestPermissionsAndCapture() {
@@ -219,5 +270,12 @@ class MainActivity : Activity() {
             }
         } catch (_: Exception) {}
         return "Connect Wi-Fi / Hotspot"
+    }
+
+    override fun onDestroy() {
+        try {
+            discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
+        } catch (_: Exception) {}
+        super.onDestroy()
     }
 }

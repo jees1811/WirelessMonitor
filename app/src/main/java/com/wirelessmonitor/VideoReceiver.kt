@@ -12,15 +12,21 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class VideoReceiver(
     private val surface: Surface,
     private val listenPort: Int = ScreenCaptureService.DEFAULT_UDP_PORT,
-    private val onResolutionChanged: (Int, Int) -> Unit
+    private val onResolutionChanged: (Int, Int) -> Unit,
+    private val onStatsUpdated: ((fps: Int, pingMs: Long, bitrateMbps: Float) -> Unit)? = null
 ) {
     private val isRunning = AtomicBoolean(false)
     private val controlExecutor = Executors.newSingleThreadExecutor()
+    private var telemetryScheduler: ScheduledExecutorService? = null
+
     private var udpSocket: DatagramSocket? = null
     private var videoDecoder: MediaCodec? = null
     private var audioTrack: AudioTrack? = null
@@ -39,10 +45,24 @@ class VideoReceiver(
     private var receivedChunkCount = 0
     private var lastKeyframeReqTime = 0L
 
+    private val decodedFramesCounter = AtomicInteger(0)
+    private val droppedFramesCounter = AtomicInteger(0)
+    @Volatile private var lastPingMs = 0L
+    @Volatile private var currentBitrateBps = 14_000_000
+
     fun start() {
         if (isRunning.getAndSet(true)) return
         initAudioTrack()
         initDecoder(currentMime, currentWidth, currentHeight)
+
+        telemetryScheduler = Executors.newSingleThreadScheduledExecutor().also { sched ->
+            sched.scheduleAtFixedRate({
+                val fps = decodedFramesCounter.getAndSet(0) * 2
+                val dropped = droppedFramesCounter.getAndSet(0)
+                sendHeartbeat(dropped)
+                onStatsUpdated?.invoke(fps, lastPingMs, currentBitrateBps / 1_000_000f)
+            }, 500, 500, TimeUnit.MILLISECONDS)
+        }
 
         Thread {
             try {
@@ -58,7 +78,12 @@ class VideoReceiver(
                     socket.receive(packet)
                     senderAddress = packet.address
                     senderPort = packet.port
-                    if (packet.length >= 17) {
+                    if (packet.length >= 13 && buf[0] == ScreenCaptureService.PACKET_HEARTBEAT_ACK) {
+                        val bb = ByteBuffer.wrap(buf, 1, 12)
+                        val sentTs = bb.long
+                        currentBitrateBps = bb.int
+                        lastPingMs = ((System.nanoTime() - sentTs) / 1_000_000L).coerceAtLeast(1L)
+                    } else if (packet.length >= 17) {
                         handlePacket(buf, packet.length)
                     }
                 }
@@ -66,6 +91,21 @@ class VideoReceiver(
                 e.printStackTrace()
             }
         }.start()
+    }
+
+    private fun sendHeartbeat(droppedFrames: Int) {
+        val addr = senderAddress ?: return
+        val socket = udpSocket ?: return
+        val payload = ByteBuffer.allocate(13).apply {
+            put(ScreenCaptureService.PACKET_HEARTBEAT)
+            putLong(System.nanoTime())
+            putInt(droppedFrames)
+        }.array()
+        controlExecutor.execute {
+            try {
+                socket.send(DatagramPacket(payload, payload.size, addr, senderPort))
+            } catch (_: Exception) {}
+        }
     }
 
     fun sendTouch(action: Int, normX: Float, normY: Float) {
@@ -164,6 +204,7 @@ class VideoReceiver(
                     val isHevc = cfg.get() == 1.toByte()
                     val w = cfg.int
                     val h = cfg.int
+                    if (payload.size >= 13) currentBitrateBps = cfg.int
                     val targetMime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
                     if (targetMime != currentMime || w != currentWidth || h != currentHeight) {
                         initDecoder(targetMime, w, h)
@@ -176,6 +217,7 @@ class VideoReceiver(
 
                 if (frameId != activeFrameId) {
                     if (activeFrameId != -1 && activeChunks != null && receivedChunkCount < (activeChunks?.size ?: 0)) {
+                        droppedFramesCounter.incrementAndGet()
                         requestKeyframe()
                     }
                     if (frameId < activeFrameId && (activeFrameId - frameId) < 1000) {
@@ -226,6 +268,7 @@ class VideoReceiver(
                 inBuf?.put(data)
                 decoder.queueInputBuffer(inIdx, 0, data.size, ptsUs, 0)
             } else {
+                droppedFramesCounter.incrementAndGet()
                 requestKeyframe()
             }
 
@@ -233,6 +276,7 @@ class VideoReceiver(
             var outIdx = decoder.dequeueOutputBuffer(info, 0)
             while (outIdx >= 0) {
                 decoder.releaseOutputBuffer(outIdx, true)
+                decodedFramesCounter.incrementAndGet()
                 outIdx = decoder.dequeueOutputBuffer(info, 0)
             }
         } catch (_: Exception) {
@@ -256,6 +300,7 @@ class VideoReceiver(
 
     fun stop() {
         if (!isRunning.getAndSet(false)) return
+        try { telemetryScheduler?.shutdownNow() } catch (_: Exception) {}
         try { udpSocket?.close() } catch (_: Exception) {}
         try { videoDecoder?.stop(); videoDecoder?.release() } catch (_: Exception) {}
         try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}

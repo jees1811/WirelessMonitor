@@ -57,7 +57,8 @@ class ScreenCaptureService : Service() {
         const val PACKET_KEYFRAME_REQ: Byte = 0x03
         const val PACKET_CONFIG: Byte = 0x04
         const val PACKET_TOUCH: Byte = 0x05
-        const val PACKET_GAMEPAD: Byte = 0x06
+        const val PACKET_HEARTBEAT: Byte = 0x07
+        const val PACKET_HEARTBEAT_ACK: Byte = 0x08
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -79,6 +80,8 @@ class ScreenCaptureService : Service() {
 
     private var streamWidth = 1400
     private var streamHeight = 1000
+    private var maxBitrate = 14_000_000
+    private var currentBitrate = 14_000_000
     private var useHevc = true
     private var cachedConfigNal: ByteArray? = null
 
@@ -114,10 +117,13 @@ class ScreenCaptureService : Service() {
         if (highQuality) {
             streamWidth = 1680
             streamHeight = 1200
+            maxBitrate = 18_000_000
         } else {
             streamWidth = 1400
             streamHeight = 1000
+            maxBitrate = 14_000_000
         }
+        currentBitrate = maxBitrate
 
         startForegroundCompat()
 
@@ -135,21 +141,20 @@ class ScreenCaptureService : Service() {
                 "Low-Latency Screen Stream",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
 
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("WirelessMonitor Active")
-                .setContentText("Streaming 7:5 video, audio & remote touch")
+                .setContentText("Streaming 7:5 adaptive video, audio & touch")
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("WirelessMonitor Active")
-                .setContentText("Streaming 7:5 video, audio & remote touch")
+                .setContentText("Streaming 7:5 adaptive video, audio & touch")
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .build()
         }
@@ -224,14 +229,13 @@ class ScreenCaptureService : Service() {
     }
 
     private fun setupVideoEncoder() {
-        val bitrate = if (streamWidth >= 1680) 18_000_000 else 14_000_000
         val mimeTypes = listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
 
         for (mime in mimeTypes) {
             try {
                 val format = MediaFormat.createVideoFormat(mime, streamWidth, streamHeight).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_BIT_RATE, currentBitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, 60)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                     setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -253,11 +257,29 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun adjustBitrate(droppedFrames: Int) {
+        val nextBitrate = if (droppedFrames > 1) {
+            (currentBitrate * 0.75).toInt().coerceAtLeast(6_000_000)
+        } else {
+            (currentBitrate + 1_500_000).coerceAtMost(maxBitrate)
+        }
+        if (nextBitrate != currentBitrate) {
+            currentBitrate = nextBitrate
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, currentBitrate)
+            }
+            try {
+                videoEncoder?.setParameters(params)
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun sendStreamMetadata() {
-        val meta = ByteBuffer.allocate(9).apply {
+        val meta = ByteBuffer.allocate(13).apply {
             put(if (useHevc) 1.toByte() else 0.toByte())
             putInt(streamWidth)
             putInt(streamHeight)
+            putInt(currentBitrate)
         }.array()
         sendPacketized(PACKET_CONFIG, 0, System.nanoTime() / 1000L, meta)
         cachedConfigNal?.let {
@@ -317,6 +339,23 @@ class ScreenCaptureService : Service() {
                                 val normY = bb.float
                                 mainHandler.post {
                                     RemoteInputService.instance?.handleRemoteTouch(action, normX, normY)
+                                }
+                            }
+                        }
+                        PACKET_HEARTBEAT -> {
+                            if (packet.length >= 13) {
+                                val bb = ByteBuffer.wrap(buf, 1, 12)
+                                val clientTs = bb.long
+                                val dropped = bb.int
+                                adjustBitrate(dropped)
+
+                                val ack = ByteBuffer.allocate(13).apply {
+                                    put(PACKET_HEARTBEAT_ACK)
+                                    putLong(clientTs)
+                                    putInt(currentBitrate)
+                                }.array()
+                                targetAddress?.let { addr ->
+                                    socket.send(DatagramPacket(ack, ack.size, addr, targetPort))
                                 }
                             }
                         }
