@@ -16,19 +16,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Write upgraded low-latency UDP and 7:5 codebase
+      - name: Apply upgraded files
         run: |
-          python3 - << 'EOF'
-          import os, shutil
+          rm -rf app/src/main/res/values/app
+          mkdir -p app/src/main/java/com/wirelessmonitor
 
-          # Remove accidental nested duplicate folder if present
-          dup_dir = "app/src/main/res/values/app"
-          if os.path.exists(dup_dir):
-              shutil.rmtree(dup_dir)
-
-          files = {}
-
-          files["app/src/main/AndroidManifest.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.INTERNET" />
@@ -81,9 +75,10 @@ jobs:
               </application>
 
           </manifest>
-          """
+          EOF
 
-          files["app/src/main/java/com/wirelessmonitor/VideoReceiverView.kt"] = """package com.wirelessmonitor
+          cat << 'EOF' > app/src/main/java/com/wirelessmonitor/VideoReceiverView.kt
+          package com.wirelessmonitor
 
           import android.content.Context
           import android.util.AttributeSet
@@ -151,9 +146,10 @@ jobs:
                   onSurfaceDestroyed?.invoke()
               }
           }
-          """
+          EOF
 
-          files["app/src/main/java/com/wirelessmonitor/ScreenCaptureService.kt"] = """package com.wirelessmonitor
+          cat << 'EOF' > app/src/main/java/com/wirelessmonitor/ScreenCaptureService.kt
+          package com.wirelessmonitor
 
           import android.Manifest
           import android.app.Notification
@@ -174,5 +170,273 @@ jobs:
           import android.media.MediaCodecInfo
           import android.media.MediaFormat
           import android.media.projection.MediaProjection
-          import android
-          
+          import android.media.projection.MediaProjectionManager
+          import android.net.wifi.WifiManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.view.Surface
+          import androidx.core.content.ContextCompat
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import java.nio.ByteBuffer
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicInteger
+
+          class ScreenCaptureService : Service() {
+
+              companion object {
+                  const val ACTION_START = "com.wirelessmonitor.ACTION_START"
+                  const val ACTION_STOP = "com.wirelessmonitor.ACTION_STOP"
+                  const val EXTRA_RESULT_CODE = "result_code"
+                  const val EXTRA_DATA = "data"
+                  const val EXTRA_TARGET_IP = "target_ip"
+                  const val EXTRA_UDP_PORT = "udp_port"
+                  const val EXTRA_HIGH_QUALITY = "high_quality"
+
+                  const val DEFAULT_UDP_PORT = 50000
+                  private const val CHANNEL_ID = "wireless_monitor_stream"
+                  private const val NOTIFICATION_ID = 1001
+                  private const val MAX_UDP_PAYLOAD = 1380
+
+                  const val PACKET_VIDEO: Byte = 0x01
+                  const val PACKET_AUDIO: Byte = 0x02
+                  const val PACKET_KEYFRAME_REQ: Byte = 0x03
+                  const val PACKET_CONFIG: Byte = 0x04
+              }
+
+              private var mediaProjection: MediaProjection? = null
+              private var virtualDisplay: VirtualDisplay? = null
+              private var videoEncoder: MediaCodec? = null
+              private var inputSurface: Surface? = null
+              private var audioRecord: AudioRecord? = null
+
+              private var udpSocket: DatagramSocket? = null
+              private var targetAddress: InetAddress? = null
+              private var targetPort: Int = DEFAULT_UDP_PORT
+
+              private var wakeLock: PowerManager.WakeLock? = null
+              private var wifiLock: WifiManager.WifiLock? = null
+
+              private val isRunning = AtomicBoolean(false)
+              private val frameCounter = AtomicInteger(0)
+              private val audioFrameCounter = AtomicInteger(0)
+
+              private var streamWidth = 1400
+              private var streamHeight = 1000
+              private var useHevc = true
+              private var cachedConfigNal: ByteArray? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopStreaming()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
+                  val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      intent?.getParcelableExtra(EXTRA_DATA)
+                  }
+                  val targetIp = intent?.getStringExtra(EXTRA_TARGET_IP) ?: return START_NOT_STICKY
+                  targetPort = intent?.getIntExtra(EXTRA_UDP_PORT, DEFAULT_UDP_PORT) ?: DEFAULT_UDP_PORT
+                  val highQuality = intent?.getBooleanExtra(EXTRA_HIGH_QUALITY, false) ?: false
+
+                  if (highQuality) {
+                      streamWidth = 1680
+                      streamHeight = 1200
+                  } else {
+                      streamWidth = 1400
+                      streamHeight = 1000
+                  }
+
+                  startForegroundCompat()
+
+                  if (resultCode != -1 && data != null && !isRunning.get()) {
+                      startStreaming(resultCode, data, targetIp)
+                  }
+
+                  return START_STICKY
+              }
+
+              private fun startForegroundCompat() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          CHANNEL_ID,
+                          "Low-Latency Screen Stream",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(channel)
+                  }
+
+                  val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, CHANNEL_ID)
+                          .setContentTitle("WirelessMonitor Active")
+                          .setContentText("Streaming 7:5 low-latency video & audio")
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .build()
+                  } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(this)
+                          .setContentTitle("WirelessMonitor Active")
+                          .setContentText("Streaming 7:5 low-latency video & audio")
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .build()
+                  }
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(
+                          NOTIFICATION_ID,
+                          notification,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                      )
+                  } else {
+                      startForeground(NOTIFICATION_ID, notification)
+                  }
+              }
+
+              private fun acquireLocks() {
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WirelessMonitor::StreamLock").apply {
+                      acquire(4 * 60 * 60 * 1000L)
+                  }
+
+                  val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                  val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                  } else {
+                      @Suppress("DEPRECATION")
+                      WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                  }
+                  wifiLock = wm.createWifiLock(lockMode, "WirelessMonitor::LowLatencyWifi").apply {
+                      acquire()
+                  }
+              }
+
+              private fun startStreaming(resultCode: Int, data: Intent, targetIp: String) {
+                  isRunning.set(true)
+                  acquireLocks()
+
+                  Thread {
+                      try {
+                          targetAddress = InetAddress.getByName(targetIp)
+                          udpSocket = DatagramSocket().apply {
+                              sendBufferSize = 512 * 1024
+                              trafficClass = 0x10
+                          }
+
+                          val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                          mediaProjection = mpm.getMediaProjection(resultCode, data)
+
+                          setupVideoEncoder()
+                          virtualDisplay = mediaProjection?.createVirtualDisplay(
+                              "WirelessMonitor7x5",
+                              streamWidth,
+                              streamHeight,
+                              240,
+                              DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                              inputSurface,
+                              null,
+                              null
+                          )
+
+                          startControlListenerThread()
+                          startAudioCaptureThread()
+                          runVideoEncodeLoop()
+                      } catch (e: Exception) {
+                          e.printStackTrace()
+                      } finally {
+                          stopStreaming()
+                      }
+                  }.start()
+              }
+
+              private fun setupVideoEncoder() {
+                  val bitrate = if (streamWidth >= 1680) 18_000_000 else 14_000_000
+                  val mimeTypes = listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+
+                  for (mime in mimeTypes) {
+                      try {
+                          val format = MediaFormat.createVideoFormat(mime, streamWidth, streamHeight).apply {
+                              setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                              setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                              setInteger(MediaFormat.KEY_FRAME_RATE, 60)
+                              setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                              setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                              setInteger(MediaFormat.KEY_PRIORITY, 0)
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                  setInteger(MediaFormat.KEY_LATENCY, 1)
+                              }
+                          }
+                          val codec = MediaCodec.createEncoderByType(mime)
+                          codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                          inputSurface = codec.createInputSurface()
+                          codec.start()
+                          videoEncoder = codec
+                          useHevc = (mime == MediaFormat.MIMETYPE_VIDEO_HEVC)
+                          sendStreamMetadata()
+                          return
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+
+              private fun sendStreamMetadata() {
+                  val meta = ByteBuffer.allocate(9).apply {
+                      put(if (useHevc) 1.toByte() else 0.toByte())
+                      putInt(streamWidth)
+                      putInt(streamHeight)
+                  }.array()
+                  sendPacketized(PACKET_CONFIG, 0, System.nanoTime() / 1000L, meta)
+                  cachedConfigNal?.let {
+                      sendPacketized(PACKET_VIDEO, frameCounter.incrementAndGet(), System.nanoTime() / 1000L, it)
+                  }
+              }
+
+              private fun runVideoEncodeLoop() {
+                  val bufferInfo = MediaCodec.BufferInfo()
+                  val encoder = videoEncoder ?: return
+
+                  while (isRunning.get()) {
+                      val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 10_000)
+                      if (outIndex >= 0) {
+                          val encodedBuffer = encoder.getOutputBuffer(outIndex)
+                          if (encodedBuffer != null && bufferInfo.size > 0) {
+                              encodedBuffer.position(bufferInfo.offset)
+                              encodedBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                              val bytes = ByteArray(bufferInfo.size)
+                              encodedBuffer.get(bytes)
+
+                              if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                  cachedConfigNal = bytes
+                                  sendStreamMetadata()
+                              }
+
+                              val fid = frameCounter.incrementAndGet()
+                              sendPacketized(PACKET_VIDEO, fid, bufferInfo.presentationTimeUs, bytes)
+                          }
+                          encoder.releaseOutputBuffer(outIndex, false)
+                      }
+                  }
+              }
+
+              private fun startControlListenerThread() {
+                  Thread {
+                      val socket = udpSocket ?: return@Thread
+                      val buf = ByteArray(64)
+                      val packet = DatagramPacket(buf, buf.size)
+                      while (isRunning.get()) {
+                          try {
+                              socket.receive(packet)
+                              if (packet.length > 0 && buf[0] == PACKET_KEYFRAME_REQ) {
+                                  sendStreamMetadata()
+                                  val params = Bundle().apply {
+                                      putInt(MediaCodec.PARAMETER_KEY_REQUE
