@@ -24,8 +24,11 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
 
@@ -41,6 +44,9 @@ class MainActivity : Activity() {
 
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private val isResolvingNsd = AtomicBoolean(false)
+    private val beaconListenerRunning = AtomicBoolean(false)
+    private var beaconListenSocket: DatagramSocket? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -167,6 +173,46 @@ class MainActivity : Activity() {
         scroll.addView(container)
         setContentView(scroll)
         startNsdDiscovery()
+        startBeaconListener()
+    }
+
+    private fun onReceiverDiscovered(hostIp: String) {
+        runOnUiThread {
+            if (ipInput.text.toString().trim() != hostIp) {
+                ipInput.setText(hostIp)
+            }
+            autoDiscoverBtn.text = "Found Pad 2 ($hostIp) — Tap to Stream"
+            autoDiscoverBtn.isEnabled = true
+            autoDiscoverBtn.setOnClickListener {
+                getSharedPreferences("wm_prefs", Context.MODE_PRIVATE)
+                    .edit().putString("last_ip", hostIp).apply()
+                requestPermissionsAndCapture()
+            }
+        }
+    }
+
+    private fun startBeaconListener() {
+        beaconListenerRunning.set(true)
+        Thread({
+            try {
+                val socket = DatagramSocket(ScreenCaptureService.DISCOVERY_BEACON_PORT).apply {
+                    reuseAddress = true
+                    broadcast = true
+                }
+                beaconListenSocket = socket
+                val buf = ByteArray(128)
+                val packet = DatagramPacket(buf, buf.size)
+                while (beaconListenerRunning.get()) {
+                    socket.receive(packet)
+                    val msg = String(buf, 0, packet.length, Charsets.UTF_8)
+                    if (msg.startsWith("WM_PAD2_READY:")) {
+                        val hostIp = packet.address?.hostAddress ?: continue
+                        onReceiverDiscovered(hostIp)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }, "WM-BeaconListener").start()
     }
 
     private fun startNsdDiscovery() {
@@ -175,25 +221,21 @@ class MainActivity : Activity() {
             val listener = object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(regType: String) {}
                 override fun onServiceFound(service: NsdServiceInfo) {
-                    if (service.serviceType.contains("wirelessmonitor")) {
-                        @Suppress("DEPRECATION")
-                        manager.resolveService(service, object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                                @Suppress("DEPRECATION")
-                                val hostIp = serviceInfo.host?.hostAddress ?: return
-                                runOnUiThread {
-                                    ipInput.setText(hostIp)
-                                    autoDiscoverBtn.text = "Found Pad 2 ($hostIp) — Tap to Stream"
-                                    autoDiscoverBtn.isEnabled = true
-                                    autoDiscoverBtn.setOnClickListener {
-                                        getSharedPreferences("wm_prefs", Context.MODE_PRIVATE)
-                                            .edit().putString("last_ip", hostIp).apply()
-                                        requestPermissionsAndCapture()
-                                    }
+                    if (service.serviceType.contains("wirelessmonitor") || service.serviceName.contains("OnePlusPad2")) {
+                        if (isResolvingNsd.compareAndSet(false, true)) {
+                            @Suppress("DEPRECATION")
+                            manager.resolveService(service, object : NsdManager.ResolveListener {
+                                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                                    isResolvingNsd.set(false)
                                 }
-                            }
-                        })
+                                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                                    isResolvingNsd.set(false)
+                                    @Suppress("DEPRECATION")
+                                    val hostIp = serviceInfo.host?.hostAddress ?: return
+                                    onReceiverDiscovered(hostIp)
+                                }
+                            })
+                        }
                     }
                 }
                 override fun onServiceLost(service: NsdServiceInfo) {}
@@ -273,6 +315,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        beaconListenerRunning.set(false)
+        try { beaconListenSocket?.close() } catch (_: Exception) {}
         try {
             discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
         } catch (_: Exception) {}

@@ -13,6 +13,10 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.FrameLayout
 import android.widget.TextView
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ReceiverActivity : Activity() {
 
@@ -25,8 +29,10 @@ class ReceiverActivity : Activity() {
     private var receiverView: VideoReceiverView? = null
     private var videoReceiver: VideoReceiver? = null
     private var hudText: TextView? = null
+    private var exitBtn: TextView? = null
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
+    private val beaconRunning = AtomicBoolean(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,12 +61,28 @@ class ReceiverActivity : Activity() {
             }
         }
 
+        val exit = TextView(this).apply {
+            text = "✕ Exit"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#66000000"))
+            setPadding(20, 10, 20, 10)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply {
+                setMargins(16, 16, 16, 16)
+            }
+            setOnClickListener { finish() }
+        }
+
         val hud = TextView(this).apply {
-            text = "Waiting for OnePlus 13 stream..."
+            text = "Waiting for OnePlus 13..."
             textSize = 12f
             setTextColor(Color.parseColor("#B9F6CA"))
             setBackgroundColor(Color.parseColor("#66000000"))
-            setPadding(16, 8, 16, 8)
+            setPadding(16, 10, 16, 10)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -69,17 +91,44 @@ class ReceiverActivity : Activity() {
                 setMargins(16, 16, 16, 16)
             }
             setOnClickListener {
-                alpha = if (alpha > 0.5f) 0.1f else 1.0f
+                val nextAlpha = if (alpha > 0.5f) 0.12f else 1.0f
+                alpha = nextAlpha
+                exitBtn?.alpha = nextAlpha
             }
         }
 
         receiverView = view
         hudText = hud
+        exitBtn = exit
         root.addView(view)
+        root.addView(exit)
         root.addView(hud)
         setContentView(root)
         enterFullscreen()
         registerNsdService(port)
+        startUdpBeacon(port)
+    }
+
+    private fun startUdpBeacon(port: Int) {
+        beaconRunning.set(true)
+        Thread({
+            var socket: DatagramSocket? = null
+            try {
+                socket = DatagramSocket().apply { broadcast = true }
+                val msg = "WM_PAD2_READY:$port".toByteArray(Charsets.UTF_8)
+                val broadcastAddr = InetAddress.getByName("255.255.255.255")
+                val packet = DatagramPacket(msg, msg.size, broadcastAddr, ScreenCaptureService.DISCOVERY_BEACON_PORT)
+                while (beaconRunning.get()) {
+                    try {
+                        socket.send(packet)
+                    } catch (_: Exception) {}
+                    Thread.sleep(1000)
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { socket?.close() } catch (_: Exception) {}
+            }
+        }, "WM-UdpBeacon").start()
     }
 
     private fun registerNsdService(port: Int) {
@@ -135,6 +184,7 @@ class ReceiverActivity : Activity() {
     }
 
     override fun onDestroy() {
+        beaconRunning.set(false)
         try {
             registrationListener?.let { nsdManager?.unregisterService(it) }
         } catch (_: Exception) {}

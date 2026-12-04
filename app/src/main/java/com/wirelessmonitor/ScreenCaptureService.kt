@@ -48,9 +48,10 @@ class ScreenCaptureService : Service() {
         const val EXTRA_HIGH_QUALITY = "high_quality"
 
         const val DEFAULT_UDP_PORT = 50000
+        const val DISCOVERY_BEACON_PORT = 50001
         private const val CHANNEL_ID = "wireless_monitor_stream"
         private const val NOTIFICATION_ID = 1001
-        private const val MAX_UDP_PAYLOAD = 1380
+        private const val MAX_UDP_PAYLOAD = 1360
 
         const val PACKET_VIDEO: Byte = 0x01
         const val PACKET_AUDIO: Byte = 0x02
@@ -59,6 +60,7 @@ class ScreenCaptureService : Service() {
         const val PACKET_TOUCH: Byte = 0x05
         const val PACKET_HEARTBEAT: Byte = 0x07
         const val PACKET_HEARTBEAT_ACK: Byte = 0x08
+        const val PACKET_CODEC_CSD: Byte = 0x09
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -83,7 +85,7 @@ class ScreenCaptureService : Service() {
     private var maxBitrate = 14_000_000
     private var currentBitrate = 14_000_000
     private var useHevc = true
-    private var cachedConfigNal: ByteArray? = null
+    @Volatile private var cachedConfigNal: ByteArray? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -114,6 +116,11 @@ class ScreenCaptureService : Service() {
         targetPort = intent?.getIntExtra(EXTRA_UDP_PORT, DEFAULT_UDP_PORT) ?: DEFAULT_UDP_PORT
         val highQuality = intent?.getBooleanExtra(EXTRA_HIGH_QUALITY, false) ?: false
 
+        // Cleanly terminate any existing session before starting a fresh one
+        if (isRunning.get()) {
+            stopStreaming()
+        }
+
         if (highQuality) {
             streamWidth = 1680
             streamHeight = 1200
@@ -127,7 +134,7 @@ class ScreenCaptureService : Service() {
 
         startForegroundCompat()
 
-        if (resultCode != -1 && data != null && !isRunning.get()) {
+        if (resultCode != -1 && data != null) {
             startStreaming(resultCode, data, targetIp)
         }
 
@@ -192,7 +199,7 @@ class ScreenCaptureService : Service() {
         isRunning.set(true)
         acquireLocks()
 
-        Thread {
+        Thread({
             try {
                 targetAddress = InetAddress.getByName(targetIp)
                 udpSocket = DatagramSocket().apply {
@@ -225,7 +232,7 @@ class ScreenCaptureService : Service() {
             } finally {
                 stopStreaming()
             }
-        }.start()
+        }, "WM-VideoEncode").start()
     }
 
     private fun setupVideoEncoder() {
@@ -275,16 +282,18 @@ class ScreenCaptureService : Service() {
     }
 
     private fun sendStreamMetadata() {
-        val meta = ByteBuffer.allocate(13).apply {
+        val csd = cachedConfigNal
+        val csdLen = csd?.size ?: 0
+        val meta = ByteBuffer.allocate(13 + csdLen).apply {
             put(if (useHevc) 1.toByte() else 0.toByte())
             putInt(streamWidth)
             putInt(streamHeight)
             putInt(currentBitrate)
+            if (csd != null && csdLen > 0) {
+                put(csd)
+            }
         }.array()
         sendPacketized(PACKET_CONFIG, 0, System.nanoTime() / 1000L, meta)
-        cachedConfigNal?.let {
-            sendPacketized(PACKET_VIDEO, frameCounter.incrementAndGet(), System.nanoTime() / 1000L, it)
-        }
     }
 
     private fun runVideoEncodeLoop() {
@@ -301,13 +310,16 @@ class ScreenCaptureService : Service() {
                     val bytes = ByteArray(bufferInfo.size)
                     encodedBuffer.get(bytes)
 
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                    val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    if (isConfig) {
                         cachedConfigNal = bytes
                         sendStreamMetadata()
+                        val fid = frameCounter.incrementAndGet()
+                        sendPacketized(PACKET_CODEC_CSD, fid, bufferInfo.presentationTimeUs, bytes)
+                    } else {
+                        val fid = frameCounter.incrementAndGet()
+                        sendPacketized(PACKET_VIDEO, fid, bufferInfo.presentationTimeUs, bytes)
                     }
-
-                    val fid = frameCounter.incrementAndGet()
-                    sendPacketized(PACKET_VIDEO, fid, bufferInfo.presentationTimeUs, bytes)
                 }
                 encoder.releaseOutputBuffer(outIndex, false)
             }
@@ -315,7 +327,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun startControlListenerThread() {
-        Thread {
+        Thread({
             val socket = udpSocket ?: return@Thread
             val buf = ByteArray(128)
             val packet = DatagramPacket(buf, buf.size)
@@ -337,8 +349,9 @@ class ScreenCaptureService : Service() {
                                 val action = bb.get().toInt()
                                 val normX = bb.float
                                 val normY = bb.float
+                                val ratio = streamWidth.toFloat() / streamHeight.toFloat()
                                 mainHandler.post {
-                                    RemoteInputService.instance?.handleRemoteTouch(action, normX, normY)
+                                    RemoteInputService.instance?.handleRemoteTouch(action, normX, normY, ratio)
                                 }
                             }
                         }
@@ -363,7 +376,7 @@ class ScreenCaptureService : Service() {
                 } catch (_: Exception) {
                 }
             }
-        }.start()
+        }, "WM-ControlListener").start()
     }
 
     private fun startAudioCaptureThread() {
@@ -371,7 +384,7 @@ class ScreenCaptureService : Service() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         val projection = mediaProjection ?: return
 
-        Thread {
+        Thread({
             try {
                 val sampleRate = 48000
                 val channelConfig = AudioFormat.CHANNEL_IN_STEREO
@@ -412,7 +425,7 @@ class ScreenCaptureService : Service() {
             } catch (e: Exception) {
                 e.printStackTrace()
             }
-        }.start()
+        }, "WM-AudioCapture").start()
     }
 
     private fun sendPacketized(type: Byte, frameId: Int, ptsUs: Long, data: ByteArray) {

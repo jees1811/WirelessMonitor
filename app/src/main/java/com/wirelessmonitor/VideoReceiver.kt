@@ -31,16 +31,16 @@ class VideoReceiver(
     private var videoDecoder: MediaCodec? = null
     private var audioTrack: AudioTrack? = null
 
-    @Volatile
-    private var senderAddress: InetAddress? = null
-    @Volatile
-    private var senderPort: Int = listenPort
+    @Volatile private var senderAddress: InetAddress? = null
+    @Volatile private var senderPort: Int = listenPort
 
     private var currentMime = MediaFormat.MIMETYPE_VIDEO_HEVC
     private var currentWidth = 1400
     private var currentHeight = 1000
+    private var decoderConfiguredWithCsd = false
 
     private var activeFrameId = -1
+    private var activeFrameType: Byte = ScreenCaptureService.PACKET_VIDEO
     private var activeChunks: Array<ByteArray?>? = null
     private var receivedChunkCount = 0
     private var lastKeyframeReqTime = 0L
@@ -53,18 +53,21 @@ class VideoReceiver(
     fun start() {
         if (isRunning.getAndSet(true)) return
         initAudioTrack()
-        initDecoder(currentMime, currentWidth, currentHeight)
+        initDecoder(currentMime, currentWidth, currentHeight, null)
 
         telemetryScheduler = Executors.newSingleThreadScheduledExecutor().also { sched ->
             sched.scheduleAtFixedRate({
                 val fps = decodedFramesCounter.getAndSet(0) * 2
                 val dropped = droppedFramesCounter.getAndSet(0)
                 sendHeartbeat(dropped)
+                if (fps == 0 && senderAddress != null) {
+                    requestKeyframe()
+                }
                 onStatsUpdated?.invoke(fps, lastPingMs, currentBitrateBps / 1_000_000f)
             }, 500, 500, TimeUnit.MILLISECONDS)
         }
 
-        Thread {
+        Thread({
             try {
                 val socket = DatagramSocket(listenPort).apply {
                     receiveBufferSize = 1024 * 1024
@@ -90,7 +93,7 @@ class VideoReceiver(
             } catch (e: Exception) {
                 e.printStackTrace()
             }
-        }.start()
+        }, "WM-VideoReceive").start()
     }
 
     private fun sendHeartbeat(droppedFrames: Int) {
@@ -124,7 +127,7 @@ class VideoReceiver(
         }
     }
 
-    private fun initDecoder(mime: String, width: Int, height: Int) {
+    private fun initDecoder(mime: String, width: Int, height: Int, csdBytes: ByteArray?) {
         try {
             videoDecoder?.stop()
             videoDecoder?.release()
@@ -135,6 +138,12 @@ class VideoReceiver(
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                if (csdBytes != null && csdBytes.isNotEmpty()) {
+                    setByteBuffer("csd-0", ByteBuffer.wrap(csdBytes))
+                    decoderConfiguredWithCsd = true
+                } else {
+                    decoderConfiguredWithCsd = false
                 }
             }
             val decoder = MediaCodec.createDecoderByType(mime)
@@ -199,20 +208,22 @@ class VideoReceiver(
 
         when (type) {
             ScreenCaptureService.PACKET_CONFIG -> {
-                if (payload.size >= 9) {
+                if (payload.size >= 13) {
                     val cfg = ByteBuffer.wrap(payload)
                     val isHevc = cfg.get() == 1.toByte()
                     val w = cfg.int
                     val h = cfg.int
-                    if (payload.size >= 13) currentBitrateBps = cfg.int
+                    currentBitrateBps = cfg.int
+                    val csdLen = payload.size - 13
+                    val csd = if (csdLen > 0) ByteArray(csdLen).also { cfg.get(it) } else null
                     val targetMime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-                    if (targetMime != currentMime || w != currentWidth || h != currentHeight) {
-                        initDecoder(targetMime, w, h)
+                    if (targetMime != currentMime || w != currentWidth || h != currentHeight || (!decoderConfiguredWithCsd && csd != null)) {
+                        initDecoder(targetMime, w, h, csd)
                     }
                 }
             }
 
-            ScreenCaptureService.PACKET_VIDEO -> {
+            ScreenCaptureService.PACKET_VIDEO, ScreenCaptureService.PACKET_CODEC_CSD -> {
                 if (totalChunks <= 0 || chunkIdx >= totalChunks) return
 
                 if (frameId != activeFrameId) {
@@ -224,6 +235,7 @@ class VideoReceiver(
                         return
                     }
                     activeFrameId = frameId
+                    activeFrameType = type
                     activeChunks = arrayOfNulls(totalChunks)
                     receivedChunkCount = 0
                 }
@@ -246,7 +258,12 @@ class VideoReceiver(
                         }
                     }
                     activeChunks = null
-                    decodeVideoFrame(fullFrame, ptsUs)
+                    val flags = if (activeFrameType == ScreenCaptureService.PACKET_CODEC_CSD) {
+                        MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                    } else {
+                        0
+                    }
+                    decodeVideoFrame(fullFrame, ptsUs, flags)
                 }
             }
 
@@ -258,7 +275,7 @@ class VideoReceiver(
         }
     }
 
-    private fun decodeVideoFrame(data: ByteArray, ptsUs: Long) {
+    private fun decodeVideoFrame(data: ByteArray, ptsUs: Long, flags: Int) {
         val decoder = videoDecoder ?: return
         try {
             val inIdx = decoder.dequeueInputBuffer(0)
@@ -266,7 +283,7 @@ class VideoReceiver(
                 val inBuf = decoder.getInputBuffer(inIdx)
                 inBuf?.clear()
                 inBuf?.put(data)
-                decoder.queueInputBuffer(inIdx, 0, data.size, ptsUs, 0)
+                decoder.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
             } else {
                 droppedFramesCounter.incrementAndGet()
                 requestKeyframe()
@@ -286,7 +303,7 @@ class VideoReceiver(
 
     private fun requestKeyframe() {
         val now = System.currentTimeMillis()
-        if (now - lastKeyframeReqTime < 500) return
+        if (now - lastKeyframeReqTime < 400) return
         lastKeyframeReqTime = now
         val addr = senderAddress ?: return
         val socket = udpSocket ?: return
